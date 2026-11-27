@@ -731,3 +731,43 @@ async fn websocket_simultaneous_subscribes_all_get_ledger_info() {
         .count();
     assert_eq!(subs, 1, "four clients, one upstream subscription");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_tx_does_not_skip_a_gap() {
+    // Live from 1200, range B ends at 1099: 1100..=1199 is held by nobody.
+    let e = env_with(1, false, Some(1200)).await;
+    // The page fills before the gap: fine, and the marker points into the gap.
+    let r = call(&e, "account_tx", json!({"account": ACC, "limit": 10})).await;
+    assert_eq!(hashes(&r).len(), 10, "{r}");
+    assert_eq!(r["marker"], json!({"ledger": 1199, "seq": 0}), "{r}");
+    // The next page reaches the gap: an error, not a silent jump to older ledgers.
+    let r = call(
+        &e,
+        "account_tx",
+        json!({"account": ACC, "limit": 10, "marker": r["marker"]}),
+    )
+    .await;
+    assert_eq!(r["error"], "lgrNotFound", "{r}");
+    assert!(
+        r["error_message"].as_str().unwrap().contains("1100-1199"),
+        "{r}"
+    );
+    // A page that would need the gap to be filled.
+    let r = call(&e, "account_tx", json!({"account": ACC, "limit": 50})).await;
+    assert_eq!(r["error"], "lgrNotFound", "{r}");
+    // Spans that do not touch the gap still work.
+    let r = call(
+        &e,
+        "account_tx",
+        json!({"account": ACC, "ledger_index_max": 1099}),
+    )
+    .await;
+    assert_eq!(hashes(&r).len(), 20, "{r}");
+    let r = call(
+        &e,
+        "account_tx",
+        json!({"account": ACC, "ledger_index_min": 1200}),
+    )
+    .await;
+    assert_eq!(hashes(&r).len(), 10, "{r}");
+}

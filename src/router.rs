@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// Target number for the live nodes; a range node group is its index in `ranges`.
 pub const LIVE: usize = usize::MAX;
+/// Ledgers between node groups that no node holds.
+const GAP: usize = usize::MAX - 1;
 
 pub struct RangeSeg {
     pub first: u32,
@@ -417,6 +419,26 @@ impl Router {
             segs.push((lf.max(1), n, LIVE));
         }
         let earliest = segs.first().map(|s| s.0).unwrap_or(lf);
+        // Holes between the groups: no node holds these ledgers.
+        let mut with_gaps: Vec<(u32, u32, usize)> = Vec::new();
+        for s in segs {
+            if let Some(prev) = with_gaps.last() {
+                if s.0 > prev.1 + 1 {
+                    with_gaps.push((prev.1 + 1, s.0 - 1, GAP));
+                }
+            }
+            with_gaps.push(s);
+        }
+        let segs = with_gaps;
+        let gap_error = |lo: u32, hi: u32| {
+            rpc::error(
+                "lgrNotFound",
+                21,
+                &format!("Ledgers {lo}-{hi} are not available."),
+                method,
+                &params,
+            )
+        };
 
         let bound = |key: &str, default: u32| -> Result<u32, Value> {
             match params.get(key) {
@@ -478,6 +500,7 @@ impl Router {
         let mut start = 0;
         if let Some((ml, _)) = marker {
             match order.iter().position(|s| ml >= s.0 && ml <= s.1) {
+                Some(p) if order[p].2 == GAP => return gap_error(order[p].0, order[p].1),
                 Some(p) => start = p,
                 None => {
                     return rpc::invalid_params(
@@ -508,9 +531,19 @@ impl Router {
         while i < order.len() {
             let (lo, hi, t) = order[i];
             let remaining = limit - txs.len() as u64;
+            // A marker that points into a hole: the next page reports it instead of skipping it.
+            let gap_marker =
+                |lo: u32, hi: u32| json!({ "ledger": if forward { lo } else { hi }, "seq": 0 });
+            if t == GAP && remaining > 0 {
+                return gap_error(lo, hi);
+            }
             if remaining == 0 {
                 // The page is full and the groups so far had nothing left: is there more?
                 for &(lo, hi, t) in &order[i..] {
+                    if t == GAP {
+                        out_marker = Some(gap_marker(lo, hi));
+                        break;
+                    }
                     let r = self
                         .send(t, method, &page(lo, hi, 1, None), 0, ip, true)
                         .await;
