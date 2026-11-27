@@ -682,3 +682,52 @@ async fn status_counts_requests_per_node() {
     assert!(fails >= 1, "the busy node's answers count as failures: {s}");
     assert_eq!(s["ranges"][0]["nodes"][0]["requests"], 1, "{s}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_simultaneous_subscribes_all_get_ledger_info() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let e = env(1, false).await;
+    let ws_url = e.url.replace("http://", "ws://");
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        clients.push(connect_async(&ws_url).await.unwrap().0);
+    }
+    // All subscribe before any answer arrives.
+    for (i, ws) in clients.iter_mut().enumerate() {
+        ws.send(Message::Text(
+            json!({"id": i, "command": "subscribe", "streams": ["ledger"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    }
+    for ws in clients.iter_mut() {
+        let r = loop {
+            let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+            if v["type"] == "response" {
+                break v;
+            }
+        };
+        assert_eq!(r["status"], "success", "{r}");
+        assert!(
+            r["result"]["ledger_index"].as_u64().unwrap_or(0) >= 2000,
+            "{r}"
+        );
+    }
+    let subs = e.live[0]
+        .st
+        .ws_subs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v["streams"] == json!(["ledger"]))
+        .count();
+    assert_eq!(subs, 1, "four clients, one upstream subscription");
+}

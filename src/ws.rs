@@ -132,20 +132,20 @@ async fn hub_task(
 ) {
     let mut conn: Option<Upstream> = None;
     let mut refs: HashMap<&'static str, usize> = HashMap::new();
-    let mut waiting: HashMap<&'static str, oneshot::Sender<Result<Value, String>>> = HashMap::new();
+    // Clients waiting for the upstream's answer to a stream's first subscribe.
+    type Waiters = HashMap<&'static str, Vec<oneshot::Sender<Result<Value, String>>>>;
+    let mut waiting: Waiters = HashMap::new();
     let mut ledger_info = Map::new();
 
     // Everyone waiting for the upstream gets the error, and their count is released.
-    fn fail(
-        waiting: &mut HashMap<&'static str, oneshot::Sender<Result<Value, String>>>,
-        refs: &mut HashMap<&'static str, usize>,
-        why: &str,
-    ) {
-        for (s, w) in waiting.drain() {
-            if let Some(c) = refs.get_mut(s) {
-                *c = c.saturating_sub(1);
+    fn fail(waiting: &mut Waiters, refs: &mut HashMap<&'static str, usize>, why: &str) {
+        for (s, ws) in waiting.drain() {
+            for w in ws {
+                if let Some(c) = refs.get_mut(s) {
+                    *c = c.saturating_sub(1);
+                }
+                let _ = w.send(Err(why.to_string()));
             }
-            let _ = w.send(Err(why.to_string()));
         }
     }
 
@@ -183,10 +183,11 @@ async fn hub_task(
                 Some(HubCmd::Sub { stream, reply }) => {
                     let c = refs.entry(stream).or_insert(0);
                     *c += 1;
-                    if *c == 1 || waiting.contains_key(stream) {
-                        if let Some(old) = waiting.insert(stream, reply) {
-                            let _ = old.send(Ok(Value::Object(ledger_info.clone())));
-                        }
+                    if let Some(ws) = waiting.get_mut(stream) {
+                        // The upstream has not answered the first subscribe yet: wait with it.
+                        ws.push(reply);
+                    } else if *c == 1 {
+                        waiting.insert(stream, vec![reply]);
                         if let Some(ws) = conn.as_mut() {
                             if !send_cmd(ws, "subscribe", stream).await {
                                 conn = None;
@@ -215,10 +216,13 @@ async fn hub_task(
                     if let Some(id) = v.get("id").and_then(Value::as_str) {
                         if let Some(stream) = id.strip_prefix("hub:") {
                             if let Some(s) = STREAMS.iter().find(|s| **s == stream) {
-                                if let Some(w) = waiting.remove(s) {
+                                if let Some(ws) = waiting.remove(s) {
                                     if v.get("status").and_then(Value::as_str) == Some("error") {
-                                        if let Some(c) = refs.get_mut(s) { *c = c.saturating_sub(1); }
-                                        let _ = w.send(Err(v["error_message"].as_str().unwrap_or("subscribe failed").to_string()));
+                                        let why = v["error_message"].as_str().unwrap_or("subscribe failed").to_string();
+                                        for w in ws {
+                                            if let Some(c) = refs.get_mut(s) { *c = c.saturating_sub(1); }
+                                            let _ = w.send(Err(why.clone()));
+                                        }
                                     } else {
                                         if *s == "ledger" {
                                             if let Some(r) = v.get("result").and_then(Value::as_object) {
@@ -226,7 +230,9 @@ async fn hub_task(
                                             }
                                         }
                                         let r = if *s == "ledger" { Value::Object(ledger_info.clone()) } else { json!({}) };
-                                        let _ = w.send(Ok(r));
+                                        for w in ws {
+                                            let _ = w.send(Ok(r.clone()));
+                                        }
                                     }
                                 }
                             }
