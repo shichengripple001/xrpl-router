@@ -340,9 +340,12 @@ impl Router {
             return self.send(t, method, params, 0, ip, true).await;
         }
         let live = self.send(LIVE, method, params, 0, ip, true).await;
-        if live.get("error").and_then(Value::as_str) != Some("txnNotFound")
-            || self.ranges.is_empty()
-        {
+        // The live nodes could not answer (busy, amendment blocked, down): the ranges may still
+        // hold it, but "not found" can then not be claimed.
+        let live_down = crate::nodes::is_retriable(&live)
+            || live.get("error").and_then(Value::as_str) == Some("noNetwork");
+        let live_missing = live.get("error").and_then(Value::as_str) == Some("txnNotFound");
+        if !(live_missing || live_down) || self.ranges.is_empty() {
             return live;
         }
         let mut futs = FuturesUnordered::new();
@@ -368,7 +371,7 @@ impl Router {
             }
         }
         // A range that could not answer might hold it: do not claim it does not exist.
-        if unsure {
+        if unsure || live_down {
             rpc::no_upstream(method, params)
         } else {
             live

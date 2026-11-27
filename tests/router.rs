@@ -634,3 +634,51 @@ async fn websocket_fans_out_streams_and_routes_commands() {
         .count();
     assert_eq!(acct_subs, 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_is_found_when_the_live_node_cannot_answer() {
+    let e = env(1, false).await;
+    e.live[0].set_busy(true);
+    let hash = rows(ACC, 103..104, "A")[0].3.clone();
+    let r = call(&e, "tx", json!({"transaction": hash})).await;
+    assert_eq!(r["node"], "rangeA", "{r}");
+    // Not in any range, and the live node could not say: not "txnNotFound".
+    let r = call(&e, "tx", json!({"transaction": "CD".repeat(32)})).await;
+    assert_eq!(r["error"], "noNetwork", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_counts_requests_per_node() {
+    let e = env(2, false).await;
+    e.live[0].set_busy(true);
+    for i in 0..6 {
+        call(
+            &e,
+            "account_info",
+            json!({"account": ACC, "ledger_index": 1100 + i}),
+        )
+        .await;
+    }
+    call(
+        &e,
+        "account_info",
+        json!({"account": ACC, "ledger_index": 150}),
+    )
+    .await;
+    let s = e.app.router.status();
+    let live: u64 = s["live"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["requests"].as_u64().unwrap())
+        .sum();
+    let fails: u64 = s["live"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["failures"].as_u64().unwrap())
+        .sum();
+    assert!(live >= 6, "{s}");
+    assert!(fails >= 1, "the busy node's answers count as failures: {s}");
+    assert_eq!(s["ranges"][0]["nodes"][0]["requests"], 1, "{s}");
+}

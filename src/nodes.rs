@@ -128,7 +128,7 @@ pub fn parse_ranges(s: &str) -> Vec<(u32, u32)> {
 pub fn is_retriable(result: &Value) -> bool {
     matches!(
         result.get("error").and_then(Value::as_str),
-        Some("tooBusy" | "noNetwork" | "notReady" | "slowDown" | "noCurrent")
+        Some("tooBusy" | "noNetwork" | "notReady" | "slowDown" | "noCurrent" | "amendmentBlocked")
     )
 }
 
@@ -201,10 +201,15 @@ impl Upstream {
                 break;
             };
             tried.push(idx);
+            node.requests.fetch_add(1, Ordering::Relaxed);
             match self.call(&node, method, params, client_ip).await {
-                Ok(r) if is_retriable(&r) => last = Ok(r),
+                Ok(r) if is_retriable(&r) => {
+                    node.failures.fetch_add(1, Ordering::Relaxed);
+                    last = Ok(r)
+                }
                 Ok(r) => return Ok(r),
                 Err(e) => {
+                    node.failures.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!("{e}");
                     last = Err(e);
                 }
