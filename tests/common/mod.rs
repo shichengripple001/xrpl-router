@@ -110,13 +110,19 @@ async fn rpc(
     State(st): State<Arc<St>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     if let Some(x) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         st.fwd.lock().unwrap().push(x.to_string());
     }
     let method = body["method"].as_str().unwrap_or("").to_string();
     let p = body["params"][0].clone();
-    Json(json!({ "result": call(&st, &method, &p) }))
+    // Like xrpld, refuse an administrator's command with a bare 403.
+    if method == "forbidden_probe" {
+        st.calls.lock().unwrap().push((method, p));
+        return (axum::http::StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+    Json(json!({ "result": call(&st, &method, &p) })).into_response()
 }
 
 /// The answer to one request, shared by HTTP and WebSocket.

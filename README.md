@@ -34,6 +34,7 @@ apply. It needs no method table: a method xrpld adds later just works.
 | `tx` by hash | Live nodes first, then every range at once; the group that has it is remembered. A `ctid` names its ledger, so only that group is asked |
 | `ping`, `server_info`, `server_state`, `fee`, `ledger_current`, `ledger_closed` | Answered by the router, refreshed once per `cache.ttl_ms` |
 | `nft_info`, `nfts_by_issuer`, `nft_history` | NFT service, if configured |
+| xrpld's administrator-only methods (`stop`, `log_level`, `peers`, `get_counts`, …) and the ones that take a secret key (`sign`, `sign_for`, `channel_authorize`) | Refused by the router with `noPermission`; no node is asked |
 | Everything else (`submit`, `subscribe`, `path_find`, …) | A live node, untouched. `submit` is never retried on another node |
 
 Answers about a validated ledger, and `tx` answers, never change, so they are kept in memory (size
@@ -77,7 +78,10 @@ secure_gateway = 10.0.1.0/24      # the routers
 ```
 
 The router sends the client's address in `X-Forwarded-For`, so xrpld enforces its own per-client
-limits, `tooBusy` and permissions exactly as for a direct client. Set `trust_forwarded_for = true`
+limits, `tooBusy` and permissions exactly as for a direct client. xrpld refuses an administrator's
+command to an ordinary client with a bare HTTP 403; the router passes that on as `noPermission`.
+It also refuses administrator-only methods itself, so a node that lists the router under `admin` by
+mistake still cannot be stopped through it. Set `trust_forwarded_for = true`
 only behind a load balancer: the client address is then the last `X-Forwarded-For` entry, the one the
 balancer added.
 

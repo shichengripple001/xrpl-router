@@ -578,9 +578,27 @@ async fn the_router_leaves_permissions_and_limits_to_xrpld() {
     )
     .await;
     assert_eq!(e.a.calls_of("account_lines")[0]["limit"], 99999);
-    let r = call(&e, "stop", json!({})).await;
+    let r = call(&e, "nonsense_method", json!({})).await;
     assert_eq!(r["error"], "unknownCmd", "xrpld's own answer: {r}");
-    assert_eq!(e.live[0].count("stop"), 1);
+    assert_eq!(e.live[0].count("nonsense_method"), 1);
+    // A command xrpld refuses with a bare 403 reaches the client as noPermission, and the router does
+    // not treat the node as broken: no retry on another node, no failure counted.
+    let e3 = env(2, false).await;
+    let r = call(&e3, "forbidden_probe", json!({})).await;
+    assert_eq!(r["error"], "noPermission", "{r}");
+    assert_eq!(
+        e3.live[0].count("forbidden_probe") + e3.live[1].count("forbidden_probe"),
+        1
+    );
+    let s3 = e3.app.router.status();
+    assert!(
+        s3["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["failures"] == 0),
+        "{s3}"
+    );
     // account_tx is the exception: the router needs to know how many rows a page holds.
     call(
         &e,
@@ -849,4 +867,55 @@ async fn a_slow_client_cannot_make_the_router_hold_unbounded_data() {
     let mut ws2 = ws_connect(&e).await;
     let r = ws_ask(&mut ws2, json!({"id": 1, "command": "ping"})).await;
     assert_eq!(r["status"], "success");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_methods_never_reach_a_node() {
+    let e = env(1, false).await;
+    let admin = [
+        "stop",
+        "log_level",
+        "get_counts",
+        "peers",
+        "ledger_accept",
+        "can_delete",
+        "connect",
+        "validation_create",
+        "wallet_propose",
+        "logrotate",
+        "print",
+        "sign",
+        "sign_for",
+        "channel_authorize",
+        "ledger_request",
+        "fetch_info",
+        "validators",
+    ];
+    for m in admin {
+        let r = call(&e, m, json!({"secret": "sXXXX"})).await;
+        assert_eq!(r["error"], "noPermission", "{m}: {r}");
+    }
+    // Over WebSocket too, in the flat error form.
+    let mut ws = ws_connect(&e).await;
+    for (i, m) in admin.iter().enumerate() {
+        let r = ws_ask(&mut ws, json!({"id": 100 + i, "command": m})).await;
+        assert_eq!(
+            (r["status"].as_str(), r["error"].as_str()),
+            (Some("error"), Some("noPermission")),
+            "{m}: {r}"
+        );
+    }
+    for node in e.live.iter().chain([&e.a, &e.b]) {
+        for m in admin {
+            assert_eq!(node.count(m), 0, "{} was sent {m}", node.name);
+        }
+    }
+    // A public method with the same kind of argument still goes through.
+    call(
+        &e,
+        "account_info",
+        json!({"account": ACC, "ledger_index": 100}),
+    )
+    .await;
+    assert_eq!(e.a.count("account_info"), 1);
 }

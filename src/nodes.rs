@@ -204,15 +204,31 @@ impl Upstream {
             .send()
             .await
             .map_err(|e| format!("{}: {e}", node.name))?;
+        let status = resp.status();
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| format!("{}: {e}", node.name))?;
-        let mut v: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: bad reply: {e}", node.name))?;
-        match v.get_mut("result") {
-            Some(r) => Ok(r.take()),
-            None => Err(format!("{}: reply has no result", node.name)),
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(mut v) => match v.get_mut("result") {
+                Some(r) => Ok(r.take()),
+                None => Err(format!("{}: reply has no result", node.name)),
+            },
+            // xrpld answers a command the caller may not run with a bare 403 "Forbidden". That is an
+            // answer for the client, not a broken node.
+            Err(_)
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::UNAUTHORIZED =>
+            {
+                Ok(crate::rpc::error(
+                    "noPermission",
+                    6,
+                    "You don't have permission for this command.",
+                    method,
+                    params,
+                ))
+            }
+            Err(e) => Err(format!("{}: bad reply ({status}): {e}", node.name)),
         }
     }
 

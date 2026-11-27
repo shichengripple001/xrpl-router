@@ -39,6 +39,54 @@ pub fn is_error(result: &Value) -> bool {
     result.get("status").and_then(Value::as_str) == Some("error") || result.get("error").is_some()
 }
 
+/// Methods the router never passes on. xrpld refuses all of them to an ordinary client anyway
+/// (the router is not an administrator); refusing them here as well means a misconfigured node, one
+/// that lists the router under `admin`, still cannot be stopped or inspected through the router.
+/// The first group is every administrator-only method in xrpld's handler table; the second takes a
+/// secret key in the request, which a public service must not receive.
+pub fn is_admin_method(method: &str) -> bool {
+    matches!(
+        method,
+        "blacklist"
+            | "can_delete"
+            | "connect"
+            | "consensus_info"
+            | "fetch_info"
+            | "get_counts"
+            | "ledger_accept"
+            | "ledger_cleaner"
+            | "ledger_request"
+            | "log_level"
+            | "logrotate"
+            | "peer_reservations_add"
+            | "peer_reservations_del"
+            | "peer_reservations_list"
+            | "peers"
+            | "print"
+            | "stop"
+            | "unl_list"
+            | "validation_create"
+            | "validation_seed"
+            | "validator_info"
+            | "validator_list_sites"
+            | "validators"
+            | "wallet_propose"
+            | "sign"
+            | "sign_for"
+            | "channel_authorize"
+    )
+}
+
+pub fn no_permission(method: &str, params: &Params) -> Value {
+    error(
+        "noPermission",
+        6,
+        "You don't have permission for this command.",
+        method,
+        params,
+    )
+}
+
 /// Which ledger a request asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sel {

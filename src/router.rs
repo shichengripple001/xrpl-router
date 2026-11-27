@@ -148,6 +148,9 @@ impl Router {
     /// Does the router answer this message itself, or can it go straight to a live node? Used by
     /// the WebSocket proxy, which forwards everything else untouched.
     pub fn intercepts(&self, method: &str, params: &Params) -> bool {
+        if rpc::is_admin_method(method) {
+            return true;
+        }
         match method {
             "ping" | "server_info" | "server_state" | "fee" | "ledger_current"
             | "ledger_closed" | "account_tx" | "tx" | "nft_info" | "nfts_by_issuer"
@@ -165,6 +168,9 @@ impl Router {
     /// The router is an ordinary (not administrative) client of the nodes, so xrpld applies its own
     /// permissions and limits, per client address. The router only decides which node answers.
     pub async fn handle(&self, method: &str, params: Params, ip: Option<&str>) -> Value {
+        if rpc::is_admin_method(method) {
+            return rpc::no_permission(method, &params);
+        }
         match method {
             "ping" => json!({ "status": "success" }),
             "server_info" | "server_state" | "fee" | "ledger_current" | "ledger_closed" => {
