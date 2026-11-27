@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::nodes::{Kind as NodeKind, Node, Pool, Upstream};
-use crate::rpc::{self, Kind, Params, Sel};
+use crate::rpc::{self, Params, Sel};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use moka::future::Cache;
 use serde_json::{json, Value};
@@ -14,9 +14,8 @@ pub const LIVE: usize = usize::MAX;
 /// Ledgers between node groups that no node holds.
 const GAP: usize = usize::MAX - 1;
 
-pub struct RangeSeg {
-    pub first: u32,
-    pub last: u32,
+/// Replicas of one slice of history. What the slice holds is whatever its nodes report.
+pub struct RangeGroup {
     pub pool: Pool,
 }
 
@@ -28,7 +27,7 @@ struct Entry {
 pub struct Router {
     pub up: Arc<Upstream>,
     pub live: Pool,
-    pub ranges: Vec<RangeSeg>,
+    pub ranges: Vec<RangeGroup>,
     pub nft: Option<Pool>,
     live_first_cfg: Option<u32>,
     /// Answers that hold until the next ledger closes.
@@ -47,23 +46,13 @@ impl Router {
             cfg.upstream.retries,
         ));
         let inflight = cfg.upstream.max_inflight;
-        let mut ranges: Vec<RangeSeg> = cfg
+        let ranges: Vec<RangeGroup> = cfg
             .range
             .iter()
-            .map(|r| RangeSeg {
-                first: r.first,
-                last: r.last,
-                pool: Pool::new(
-                    &r.nodes,
-                    NodeKind::Range {
-                        first: r.first,
-                        last: r.last,
-                    },
-                    inflight,
-                ),
+            .map(|r| RangeGroup {
+                pool: Pool::new(&r.nodes, NodeKind::Range, inflight),
             })
             .collect();
-        ranges.sort_by_key(|r| r.first);
         Router {
             up,
             live: Pool::new(
@@ -114,14 +103,16 @@ impl Router {
             .unwrap_or(0)
     }
 
-    fn target_for(&self, seq: u32) -> Option<usize> {
+    /// The node group that holds this ledger: the live nodes from `live_first` on, otherwise the
+    /// first range group whose nodes all report holding it.
+    pub fn target_for(&self, seq: u32) -> Option<usize> {
         let lf = self.live_first();
         if seq >= lf {
             return Some(LIVE);
         }
         self.ranges
             .iter()
-            .position(|r| seq >= r.first && seq <= r.last.min(lf.saturating_sub(1)))
+            .position(|g| g.pool.coverage().iter().any(|&(a, b)| a <= seq && seq <= b))
     }
 
     fn pool(&self, target: usize) -> &Pool {
@@ -154,28 +145,34 @@ impl Router {
         }
     }
 
+    /// Does the router answer this message itself, or can it go straight to a live node? Used by
+    /// the WebSocket proxy, which forwards everything else untouched.
+    pub fn intercepts(&self, method: &str, params: &Params) -> bool {
+        match method {
+            "ping" | "server_info" | "server_state" | "fee" | "ledger_current"
+            | "ledger_closed" | "account_tx" | "tx" | "nft_info" | "nfts_by_issuer"
+            | "nft_history" => true,
+            _ => match rpc::selector(params) {
+                Sel::Seq(s) => self.target_for(s) != Some(LIVE),
+                Sel::Hash(_) => true,
+                _ => false,
+            },
+        }
+    }
+
     /// Answer one request. Returns the `result` object.
-    pub async fn handle(&self, method: &str, mut params: Params, ip: Option<&str>) -> Value {
-        let Some(kind) = rpc::kind(method) else {
-            return rpc::error("unknownCmd", 32, "Unknown method.", method, &params);
-        };
-        if let Err(e) = rpc::guard(method, &params) {
-            return e;
-        }
-        if let Err(e) = rpc::apply_limit(method, &mut params) {
-            return e;
-        }
-        match kind {
-            Kind::Ping => json!({ "status": "success" }),
-            Kind::PerLedger => self.per_ledger(method, params, ip).await,
-            Kind::Live => {
-                let retry = !matches!(method, "submit" | "submit_multisigned");
-                self.send(LIVE, method, &params, 0, ip, retry).await
+    ///
+    /// The router is an ordinary (not administrative) client of the nodes, so xrpld applies its own
+    /// permissions and limits, per client address. The router only decides which node answers.
+    pub async fn handle(&self, method: &str, params: Params, ip: Option<&str>) -> Value {
+        match method {
+            "ping" => json!({ "status": "success" }),
+            "server_info" | "server_state" | "fee" | "ledger_current" | "ledger_closed" => {
+                self.per_ledger(method, params, ip).await
             }
-            Kind::Ledger => self.ledger_scoped(method, params, ip).await,
-            Kind::AccountTx => self.account_tx(method, params, ip).await,
-            Kind::Tx => self.tx(method, params, ip).await,
-            Kind::Nft => match &self.nft {
+            "account_tx" => self.account_tx(method, params, ip).await,
+            "tx" => self.tx(method, params, ip).await,
+            "nft_info" | "nfts_by_issuer" | "nft_history" => match &self.nft {
                 Some(pool) => match self.up.call_pool(pool, method, &params, 0, ip, true).await {
                     Ok(v) => v,
                     Err(_) => rpc::no_upstream(method, &params),
@@ -188,6 +185,7 @@ impl Router {
                     &params,
                 ),
             },
+            _ => self.ledger_scoped(method, params, ip).await,
         }
     }
 
@@ -211,6 +209,8 @@ impl Router {
     }
 
     async fn ledger_scoped(&self, method: &str, mut params: Params, ip: Option<&str>) -> Value {
+        // A request that changes state is never sent twice.
+        let retry = !matches!(method, "submit" | "submit_multisigned");
         let n = self.validated();
         let seq = match rpc::selector(&params) {
             Sel::Validated => match n {
@@ -219,12 +219,12 @@ impl Router {
                     params.insert("ledger_index".into(), json!(n));
                     n
                 }
-                None => return self.send(LIVE, method, &params, 0, ip, true).await,
+                None => return self.send(LIVE, method, &params, 0, ip, retry).await,
             },
             Sel::Seq(s) => s,
             Sel::Hash(h) => return self.by_hash(method, params, h, ip).await,
             Sel::Current | Sel::Closed | Sel::Bad => {
-                return self.send(LIVE, method, &params, 0, ip, true).await
+                return self.send(LIVE, method, &params, 0, ip, retry).await
             }
         };
         let Some(target) = self.target_for(seq) else {
@@ -232,13 +232,13 @@ impl Router {
         };
         let pinned = n.map(|n| seq <= n).unwrap_or(false);
         if !pinned {
-            return self.send(target, method, &params, 0, ip, true).await;
+            return self.send(target, method, &params, 0, ip, retry).await;
         }
         let key = format!("{method}|{}", Value::Object(params.clone()));
         let r = self
             .imm
             .try_get_with(key, async {
-                let r = self.send(target, method, &params, seq, ip, true).await;
+                let r = self.send(target, method, &params, seq, ip, retry).await;
                 cacheable(r)
             })
             .await;
@@ -397,7 +397,16 @@ impl Router {
         else {
             return self.send(LIVE, method, &params, 0, ip, true).await;
         };
-        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(200);
+        // `limit` as xrpld reads it for an ordinary client: default 200, clamped to 10..=400. A value
+        // xrpld would refuse goes to a live node, which says so itself.
+        let (lmin, ldef, lmax) = rpc::ACCOUNT_TX_LIMIT;
+        let limit = match params.get("limit") {
+            None | Some(Value::Null) => ldef,
+            Some(v) => match v.as_u64() {
+                Some(l) if l > 0 => l.clamp(lmin, lmax),
+                _ => return self.send(LIVE, method, &params, 0, ip, true).await,
+            },
+        };
         let forward = params
             .get("forward")
             .and_then(Value::as_bool)
@@ -406,14 +415,28 @@ impl Router {
             return rpc::no_upstream(method, &params);
         };
 
-        // All the ledgers the service holds, oldest first, as (first, last, target).
+        // All the ledgers the service holds, oldest first, as (first, last, target). A group's ledgers
+        // are what its nodes report; where two groups hold the same ledger the earlier one serves it,
+        // and the live nodes serve everything from `live_first` on.
         let lf = self.live_first();
-        let mut segs: Vec<(u32, u32, usize)> = Vec::new();
-        for (i, r) in self.ranges.iter().enumerate() {
-            let hi = r.last.min(lf.saturating_sub(1));
-            if r.first <= hi {
-                segs.push((r.first, hi, i));
+        let mut groups: Vec<(u32, u32, usize)> = Vec::new();
+        for (i, g) in self.ranges.iter().enumerate() {
+            for (a, b) in g.pool.coverage() {
+                let hi = b.min(lf.saturating_sub(1));
+                if a <= hi {
+                    groups.push((a, hi, i));
+                }
             }
+        }
+        groups.sort();
+        let mut segs: Vec<(u32, u32, usize)> = Vec::new();
+        let mut end = 0u32;
+        for (a, b, i) in groups {
+            let lo = a.max(end + 1);
+            if lo <= b {
+                segs.push((lo, b, i));
+            }
+            end = end.max(b);
         }
         if lf <= n {
             segs.push((lf.max(1), n, LIVE));
@@ -627,25 +650,29 @@ impl Router {
         let ranges: Vec<Value> = self
             .ranges
             .iter()
-            .map(|r| {
-                let hi = r.last.min(lf.saturating_sub(1));
-                if r.first <= hi {
-                    covered.push((r.first, hi));
+            .map(|g| {
+                let cov = g.pool.coverage();
+                for &(a, b) in &cov {
+                    let hi = b.min(lf.saturating_sub(1));
+                    if a <= hi {
+                        covered.push((a, hi));
+                    }
                 }
-                json!({ "first": r.first, "last": r.last, "served_up_to": hi, "nodes": nodes(&r.pool) })
+                json!({ "holds": cov, "nodes": nodes(&g.pool) })
             })
             .collect();
-        // Ledgers nobody serves, between the ranges and the live window.
+        // Ledgers nobody serves, between the groups and up to the live window.
+        covered.sort();
         let mut gaps: Vec<Value> = Vec::new();
-        for w in covered.windows(2) {
-            if w[1].0 > w[0].1 + 1 {
-                gaps.push(json!([w[0].1 + 1, w[1].0 - 1]));
+        let mut end = covered.first().map(|c| c.0.saturating_sub(1)).unwrap_or(0);
+        for (a, b) in covered {
+            if a > end + 1 {
+                gaps.push(json!([end + 1, a - 1]));
             }
+            end = end.max(b);
         }
-        if let Some(last) = covered.last() {
-            if lf > last.1 + 1 {
-                gaps.push(json!([last.1 + 1, lf - 1]));
-            }
+        if !self.ranges.is_empty() && lf > end + 1 && end > 0 {
+            gaps.push(json!([end + 1, lf - 1]));
         }
         json!({
             "validated": self.validated(),

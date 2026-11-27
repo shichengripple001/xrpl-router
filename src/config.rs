@@ -37,6 +37,10 @@ impl NodeSpec {
 pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Set when a load balancer sits in front: the client address is then the last entry of
+    /// `X-Forwarded-For`. Leave it off if clients connect directly (they could forge the header).
+    #[serde(default)]
+    pub trust_forwarded_for: bool,
     pub live: LiveCfg,
     #[serde(default)]
     pub range: Vec<RangeCfg>,
@@ -59,10 +63,10 @@ pub struct LiveCfg {
     pub require_full: bool,
 }
 
+/// One group of range nodes: replicas of the same slice of history. Which ledgers the group holds
+/// is read from the nodes' own `complete_ledgers`, so appending a chunk needs no router change.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RangeCfg {
-    pub first: u32,
-    pub last: u32,
     pub nodes: Vec<NodeSpec>,
 }
 
@@ -152,23 +156,8 @@ impl Config {
         if self.live.nodes.is_empty() {
             return Err("[live] needs at least one node".into());
         }
-        let mut rs: Vec<&RangeCfg> = self.range.iter().collect();
-        rs.sort_by_key(|r| r.first);
-        for r in &rs {
-            if r.first == 0 || r.first > r.last {
-                return Err(format!("range {}-{} is not valid", r.first, r.last));
-            }
-            if r.nodes.is_empty() {
-                return Err(format!("range {}-{} has no nodes", r.first, r.last));
-            }
-        }
-        for w in rs.windows(2) {
-            if w[1].first <= w[0].last {
-                return Err(format!(
-                    "ranges {}-{} and {}-{} overlap",
-                    w[0].first, w[0].last, w[1].first, w[1].last
-                ));
-            }
+        if self.range.iter().any(|r| r.nodes.is_empty()) {
+            return Err("a [[range]] group has no nodes".into());
         }
         Ok(())
     }

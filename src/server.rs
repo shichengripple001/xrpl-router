@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::nodes::{poll_node, spawn_poller};
 use crate::router::Router;
 use crate::rpc;
-use crate::ws::{self, Hub};
+use crate::ws;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,14 +16,15 @@ use std::sync::Arc;
 
 pub struct App {
     pub router: Arc<Router>,
-    pub hub: Arc<Hub>,
+    pub trust_forwarded_for: bool,
 }
 
 impl App {
     pub fn new(cfg: &Config) -> Arc<App> {
-        let router = Arc::new(Router::new(cfg));
-        let hub = Hub::start(router.clone());
-        Arc::new(App { router, hub })
+        Arc::new(App {
+            router: Arc::new(Router::new(cfg)),
+            trust_forwarded_for: cfg.trust_forwarded_for,
+        })
     }
 
     /// Poll every node once so routing starts with real health data, then keep polling.
@@ -43,15 +44,22 @@ pub fn build(app: Arc<App>) -> axum::Router {
         .with_state(app)
 }
 
-/// The client's address: the first `X-Forwarded-For` entry when a load balancer sits in front.
-pub fn client_ip(headers: &HeaderMap, peer: &SocketAddr) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer.ip().to_string())
+/// The client's address. Behind a load balancer (`trust_forwarded_for`) it is the last
+/// `X-Forwarded-For` entry, the one the balancer added; the first can be anything the client sent.
+/// Otherwise it is the address that connected.
+pub fn client_ip(headers: &HeaderMap, peer: &SocketAddr, trust_forwarded_for: bool) -> String {
+    if trust_forwarded_for {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return ip;
+        }
+    }
+    peer.ip().to_string()
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
@@ -74,7 +82,7 @@ async fn rpc_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ip = client_ip(&headers, &peer);
+    let ip = client_ip(&headers, &peer, app.trust_forwarded_for);
     let Ok(v) = serde_json::from_slice::<Value>(&body) else {
         return (StatusCode::BAD_REQUEST, "invalid JSON").into_response();
     };

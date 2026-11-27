@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Live { require_full: bool },
-    Range { first: u32, last: u32 },
+    Range,
     Nft,
 }
 
@@ -102,12 +102,45 @@ impl Pool {
             .max()
     }
 
+    /// Ledgers every node of the group holds, from their last `server_info`. A node that has not
+    /// answered yet is left out; a node that went down keeps its last answer, so a group that is
+    /// down reads as unreachable, not as missing ledgers.
+    pub fn coverage(&self) -> Vec<(u32, u32)> {
+        let mut acc: Option<Vec<(u32, u32)>> = None;
+        for n in &self.nodes {
+            let c = n.complete.read().unwrap().clone();
+            if c.is_empty() {
+                continue;
+            }
+            acc = Some(match acc {
+                None => c,
+                Some(a) => crate::nodes::intersect(&a, &c),
+            });
+        }
+        acc.unwrap_or_default()
+    }
+
     pub fn healthy_count(&self) -> usize {
         self.nodes
             .iter()
             .filter(|n| n.healthy.load(Ordering::Relaxed))
             .count()
     }
+}
+
+/// Ledgers held by both interval lists.
+pub fn intersect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(a0, a1) in a {
+        for &(b0, b1) in b {
+            let (lo, hi) = (a0.max(b0), a1.min(b1));
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 pub fn parse_ranges(s: &str) -> Vec<(u32, u32)> {
@@ -249,9 +282,7 @@ pub async fn poll_node(up: &Upstream, node: &Node) {
                         state.is_empty() || matches!(state, "full" | "proposing" | "validating");
                     validated > 0 && (serving || (!require_full && age <= 60))
                 }
-                Kind::Range { first, last } => {
-                    complete.iter().any(|(a, b)| *a <= first && *b >= last)
-                }
+                Kind::Range => !complete.is_empty(),
                 Kind::Nft => true,
             };
             let why = if ok {

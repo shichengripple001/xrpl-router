@@ -3,6 +3,7 @@
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Json;
@@ -32,6 +33,9 @@ pub struct St {
     pub calls: Mutex<Vec<(String, Value)>>,
     pub ws_subs: Mutex<Vec<(u32, Value)>>,
     pub ws_conns: AtomicU32,
+    /// `X-Forwarded-For` of every HTTP request and WebSocket handshake.
+    pub fwd: Mutex<Vec<String>>,
+    pub fwd_ws: Mutex<Vec<String>>,
     pub tip: AtomicU32,
 }
 
@@ -77,6 +81,8 @@ pub async fn spawn_mock(spec: MockSpec) -> Mock {
         calls: Mutex::new(Vec::new()),
         ws_subs: Mutex::new(Vec::new()),
         ws_conns: AtomicU32::new(0),
+        fwd: Mutex::new(Vec::new()),
+        fwd_ws: Mutex::new(Vec::new()),
         tip: AtomicU32::new(spec.validated),
     });
     let app = axum::Router::new()
@@ -100,16 +106,29 @@ fn err(name: &str, code: u32, msg: &str) -> Value {
     json!({ "error": name, "error_code": code, "error_message": msg, "status": "error" })
 }
 
-async fn rpc(State(st): State<Arc<St>>, Json(body): Json<Value>) -> Json<Value> {
+async fn rpc(
+    State(st): State<Arc<St>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if let Some(x) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        st.fwd.lock().unwrap().push(x.to_string());
+    }
     let method = body["method"].as_str().unwrap_or("").to_string();
     let p = body["params"][0].clone();
-    st.calls.lock().unwrap().push((method.clone(), p.clone()));
+    Json(json!({ "result": call(&st, &method, &p) }))
+}
+
+/// The answer to one request, shared by HTTP and WebSocket.
+fn call(st: &St, method: &str, p: &Value) -> Value {
+    st.calls
+        .lock()
+        .unwrap()
+        .push((method.to_string(), p.clone()));
     if st.busy.load(Ordering::SeqCst) && method != "server_info" {
-        return Json(
-            json!({ "result": err("tooBusy", 9, "The server is too busy to help you now.") }),
-        );
+        return err("tooBusy", 9, "The server is too busy to help you now.");
     }
-    let r = match method.as_str() {
+    match method {
         "server_info" => {
             let c: Vec<String> = st
                 .complete
@@ -134,7 +153,7 @@ async fn rpc(State(st): State<Arc<St>>, Json(body): Json<Value>) -> Json<Value> 
                 _ => None,
             };
             match seq {
-                Some(s) if has(&st, s) || s > st.validated => json!({
+                Some(s) if has(st, s) || s > st.validated => json!({
                     "node": st.name, "ledger_index": s, "limit": p["limit"], "validated": s <= st.validated,
                     "status": "success" }),
                 _ => err("lgrNotFound", 21, "ledgerNotFound"),
@@ -147,7 +166,7 @@ async fn rpc(State(st): State<Arc<St>>, Json(body): Json<Value>) -> Json<Value> 
                 p["ledger_index"]
                     .as_u64()
                     .map(|v| v as u32)
-                    .filter(|s| has(&st, *s))
+                    .filter(|s| has(st, *s))
             };
             match seq {
                 Some(s) => {
@@ -165,10 +184,9 @@ async fn rpc(State(st): State<Arc<St>>, Json(body): Json<Value>) -> Json<Value> 
                 None => err("txnNotFound", 29, "Transaction not found."),
             }
         }
-        "account_tx" => account_tx(&st, &p),
+        "account_tx" => account_tx(st, p),
         _ => err("unknownCmd", 32, "Unknown method."),
-    };
-    Json(json!({ "result": r }))
+    }
 }
 
 /// xrpld's paging: the marker is the first row not returned, and resuming needs an exact match.
@@ -216,7 +234,14 @@ fn account_tx(st: &St, p: &Value) -> Value {
     out
 }
 
-async fn ws_upgrade(State(st): State<Arc<St>>, ws: WebSocketUpgrade) -> Response {
+async fn ws_upgrade(
+    State(st): State<Arc<St>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Some(x) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        st.fwd_ws.lock().unwrap().push(x.to_string());
+    }
     ws.on_upgrade(move |s| ws_conn(st, s))
 }
 
@@ -264,11 +289,24 @@ async fn ws_conn(st: Arc<St>, sock: WebSocket) {
                     }
                 }));
             }
+        } else if v["command"] == "close_me" {
+            break;
         } else {
-            let _ = tx.send(
-                json!({ "id": v["id"], "result": {}, "status": "success", "type": "response" })
-                    .to_string(),
-            );
+            // Any other command: answered like over HTTP, in the WebSocket reply format.
+            let mut p = v.as_object().cloned().unwrap_or_default();
+            p.remove("command");
+            p.remove("id");
+            let mut r = call(&st, v["command"].as_str().unwrap_or(""), &Value::Object(p));
+            let reply = if r["status"] == "error" {
+                let mut o = r.as_object().cloned().unwrap();
+                o.insert("id".into(), v["id"].clone());
+                o.insert("type".into(), json!("response"));
+                Value::Object(o)
+            } else {
+                r.as_object_mut().unwrap().remove("status");
+                json!({ "id": v["id"], "result": r, "status": "success", "type": "response" })
+            };
+            let _ = tx.send(reply.to_string());
         }
     }
     if let Some(p) = pusher {

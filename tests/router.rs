@@ -41,7 +41,15 @@ async fn env(nodes_live: usize, nft: bool) -> Env {
     env_with(nodes_live, nft, None).await
 }
 
+async fn env_trusting(nodes_live: usize) -> Env {
+    env_cfg(nodes_live, false, None, true).await
+}
+
 async fn env_with(nodes_live: usize, nft: bool, live_first: Option<u32>) -> Env {
+    env_cfg(nodes_live, nft, live_first, false).await
+}
+
+async fn env_cfg(nodes_live: usize, nft: bool, live_first: Option<u32>, trust: bool) -> Env {
     let mut live = Vec::new();
     for i in 0..nodes_live {
         live.push(
@@ -88,21 +96,19 @@ async fn env_with(nodes_live: usize, nft: bool, live_first: Option<u32>) -> Env 
     let toml = format!(
         r#"
 listen = "127.0.0.1:0"
+trust_forwarded_for = {}
 [live]
 nodes = [{}]
 {}
 [[range]]
-first = 1
-last = 499
 nodes = ["{}"]
 [[range]]
-first = 500
-last = 1099
 nodes = ["{}"]
 {}
 [upstream]
 poll_ms = 600000
 "#,
+        trust,
         live_urls.join(","),
         live_first
             .map(|f| format!("first = {f}"))
@@ -437,54 +443,6 @@ async fn caches_and_local_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn guards_and_limits() {
-    let e = env(1, true).await;
-    let r = call(&e, "submit", json!({"tx_json": {}, "secret": "sXXXX"})).await;
-    assert_eq!(r["error"], "noPermission");
-    let r = call(&e, "submit", json!({})).await;
-    assert_eq!(r["error"], "invalidParams");
-    let r = call(&e, "submit", json!({"tx_blob": "1200"})).await;
-    assert_eq!(r["status"], "success");
-    let r = call(&e, "ledger", json!({"ledger_index": 100, "full": true})).await;
-    assert_eq!(r["error"], "noPermission");
-    let r = call(&e, "stop", json!({})).await;
-    assert_eq!(r["error"], "unknownCmd");
-    let r = call(
-        &e,
-        "account_lines",
-        json!({"account": ACC, "ledger_index": 100, "limit": 99999}),
-    )
-    .await;
-    assert_eq!(r["limit"], 400, "{r}");
-    let r = call(
-        &e,
-        "account_lines",
-        json!({"account": ACC, "ledger_index": 101, "limit": 1}),
-    )
-    .await;
-    assert_eq!(r["limit"], 10);
-    let r = call(
-        &e,
-        "account_lines",
-        json!({"account": ACC, "ledger_index": 102, "limit": "x"}),
-    )
-    .await;
-    assert_eq!(r["error"], "invalidParams");
-    let r = call(
-        &e,
-        "account_lines",
-        json!({"account": ACC, "ledger_index": 103, "limit": 0}),
-    )
-    .await;
-    assert_eq!(r["error"], "invalidParams");
-    let r = call(&e, "nft_info", json!({"nft_id": "00"})).await;
-    assert_eq!(r["node"], "nft");
-    let e2 = env(1, false).await;
-    let r = call(&e2, "nft_info", json!({"nft_id": "00"})).await;
-    assert_eq!(r["error"], "notImpl");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn fails_over_when_a_node_is_busy() {
     let e = env(2, false).await;
     e.live[0].set_busy(true);
@@ -517,122 +475,6 @@ async fn fails_over_when_a_node_is_busy() {
         e.live[0].count("submit") + e.live[1].count("submit"),
         before + 4
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn websocket_fans_out_streams_and_routes_commands() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
-    let e = env(1, false).await;
-    let ws_url = e.url.replace("http://", "ws://");
-    let mut clients = Vec::new();
-    for i in 0..2 {
-        let (mut ws, _) = connect_async(&ws_url).await.unwrap();
-        ws.send(Message::Text(
-            json!({"id": i, "command": "subscribe", "streams": ["ledger"]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let first = loop {
-            let m = ws.next().await.unwrap().unwrap();
-            let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
-            if v["type"] == "response" {
-                break v;
-            }
-        };
-        assert_eq!(first["status"], "success", "{first}");
-        assert_eq!(first["id"], i);
-        assert!(
-            first["result"]["ledger_index"].as_u64().unwrap() >= 2000,
-            "{first}"
-        );
-        clients.push(ws);
-    }
-    for ws in clients.iter_mut() {
-        let mut seen = 0;
-        while seen < 3 {
-            let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
-            if v["type"] == "ledgerClosed" {
-                seen += 1;
-            }
-        }
-    }
-    let subs = e.live[0]
-        .st
-        .ws_subs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, v)| v["streams"] == json!(["ledger"]))
-        .count();
-    assert_eq!(subs, 1, "two clients, one upstream subscription");
-
-    // A command on the same socket is routed like HTTP.
-    let ws = &mut clients[0];
-    ws.send(Message::Text(
-        json!({"id": 77, "command": "account_info", "account": ACC, "ledger_index": 100})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let reply = loop {
-        let m = ws.next().await.unwrap().unwrap();
-        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
-        if v["id"] == 77 {
-            break v;
-        }
-    };
-    assert_eq!(reply["status"], "success");
-    assert_eq!(reply["type"], "response");
-    assert_eq!(reply["result"]["node"], "rangeA", "{reply}");
-    assert!(reply["result"].get("status").is_none());
-    ws.send(Message::Text(
-        json!({"id": 78, "command": "account_info", "account": ACC, "ledger_index": 5000000})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    // account subscriptions go through a private upstream connection
-    ws.send(Message::Text(
-        json!({"id": 79, "command": "subscribe", "accounts": [ACC]})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let mut got79 = false;
-    for _ in 0..200 {
-        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
-        if v["id"] == 79 {
-            assert_eq!(v["status"], "success", "{v}");
-            got79 = true;
-            break;
-        }
-    }
-    assert!(got79);
-    let acct_subs = e.live[0]
-        .st
-        .ws_subs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, v)| v.get("accounts").is_some())
-        .count();
-    assert_eq!(acct_subs, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -684,55 +526,6 @@ async fn status_counts_requests_per_node() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn websocket_simultaneous_subscribes_all_get_ledger_info() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
-    let e = env(1, false).await;
-    let ws_url = e.url.replace("http://", "ws://");
-    let mut clients = Vec::new();
-    for _ in 0..4 {
-        clients.push(connect_async(&ws_url).await.unwrap().0);
-    }
-    // All subscribe before any answer arrives.
-    for (i, ws) in clients.iter_mut().enumerate() {
-        ws.send(Message::Text(
-            json!({"id": i, "command": "subscribe", "streams": ["ledger"]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    }
-    for ws in clients.iter_mut() {
-        let r = loop {
-            let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
-            if v["type"] == "response" {
-                break v;
-            }
-        };
-        assert_eq!(r["status"], "success", "{r}");
-        assert!(
-            r["result"]["ledger_index"].as_u64().unwrap_or(0) >= 2000,
-            "{r}"
-        );
-    }
-    let subs = e.live[0]
-        .st
-        .ws_subs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, v)| v["streams"] == json!(["ledger"]))
-        .count();
-    assert_eq!(subs, 1, "four clients, one upstream subscription");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn account_tx_does_not_skip_a_gap() {
     // Live from 1200, range B ends at 1099: 1100..=1199 is held by nobody.
     let e = env_with(1, false, Some(1200)).await;
@@ -770,4 +563,290 @@ async fn account_tx_does_not_skip_a_gap() {
     )
     .await;
     assert_eq!(hashes(&r).len(), 10, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_router_leaves_permissions_and_limits_to_xrpld() {
+    let e = env(1, true).await;
+    // Nothing is judged or rewritten by the router: the node sees exactly what the client sent.
+    call(&e, "submit", json!({"tx_json": {}, "secret": "sXXXX"})).await;
+    assert_eq!(e.live[0].calls_of("submit")[0]["secret"], "sXXXX");
+    call(
+        &e,
+        "account_lines",
+        json!({"account": ACC, "ledger_index": 100, "limit": 99999}),
+    )
+    .await;
+    assert_eq!(e.a.calls_of("account_lines")[0]["limit"], 99999);
+    let r = call(&e, "stop", json!({})).await;
+    assert_eq!(r["error"], "unknownCmd", "xrpld's own answer: {r}");
+    assert_eq!(e.live[0].count("stop"), 1);
+    // account_tx is the exception: the router needs to know how many rows a page holds.
+    call(
+        &e,
+        "account_tx",
+        json!({"account": ACC, "limit": 99999, "ledger_index_min": 1400}),
+    )
+    .await;
+    assert_eq!(e.live[0].calls_of("account_tx")[0]["limit"], 400);
+    call(&e, "account_tx", json!({"account": ACC, "limit": "x"})).await;
+    assert_eq!(
+        e.live[0].calls_of("account_tx").last().unwrap()["limit"],
+        "x",
+        "a limit the router cannot read goes to a live node as it is"
+    );
+    let r = call(&e, "nft_info", json!({"nft_id": "00"})).await;
+    assert_eq!(r["node"], "nft");
+    let e2 = env(1, false).await;
+    let r = call(&e2, "nft_info", json!({"nft_id": "00"})).await;
+    assert_eq!(r["error"], "notImpl");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_address_reaches_the_nodes() {
+    let e = env(1, false).await;
+    let c = reqwest::Client::new();
+    let body = json!({"method": "account_info", "params": [{"account": ACC, "ledger_index": 100}]});
+    // Direct clients: the address that connected, whatever header they send.
+    c.post(&e.url)
+        .header("X-Forwarded-For", "6.6.6.6")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.a.st.fwd.lock().unwrap().last().unwrap(), "127.0.0.1");
+    // Behind a load balancer: the last entry, the one the balancer added.
+    let e2 = env_trusting(1).await;
+    c.post(&e2.url)
+        .header("X-Forwarded-For", "6.6.6.6, 9.9.9.9")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e2.a.st.fwd.lock().unwrap().last().unwrap(), "9.9.9.9");
+}
+
+async fn ws_connect(
+    e: &Env,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    tokio_tungstenite::connect_async(e.url.replace("http://", "ws://"))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn ws_reply_for(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+) -> Value {
+    use futures_util::StreamExt;
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        if v["id"] == id {
+            return v;
+        }
+    }
+}
+
+async fn ws_ask(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    v: Value,
+) -> Value {
+    use futures_util::SinkExt;
+    let id = v["id"].as_u64().unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        v.to_string().into(),
+    ))
+    .await
+    .unwrap();
+    ws_reply_for(ws, id).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_passes_everything_through_to_one_live_node_per_client() {
+    use futures_util::StreamExt;
+    let e = env(1, false).await;
+    let mut a = ws_connect(&e).await;
+    let mut b = ws_connect(&e).await;
+    // Each client has its own upstream connection, carrying the client's address.
+    let r = ws_ask(
+        &mut a,
+        json!({"id": 1, "command": "subscribe", "streams": ["ledger"]}),
+    )
+    .await;
+    assert_eq!(r["status"], "success", "{r}");
+    assert!(r["result"]["ledger_index"].as_u64().unwrap() >= 2000, "{r}");
+    let r = ws_ask(
+        &mut b,
+        json!({"id": 1, "command": "subscribe", "streams": ["ledger"]}),
+    )
+    .await;
+    assert_eq!(r["status"], "success", "{r}");
+    assert_eq!(
+        e.live[0]
+            .st
+            .ws_conns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        e.live[0].st.fwd_ws.lock().unwrap().as_slice(),
+        ["127.0.0.1", "127.0.0.1"]
+    );
+    // The node's own stream reaches the client as it is.
+    let mut seen = 0;
+    while seen < 3 {
+        let m = tokio::time::timeout(Duration::from_secs(5), a.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        if v["type"] == "ledgerClosed" {
+            seen += 1;
+        }
+    }
+    // Every kind of subscription is the node's business, not the router's.
+    let r = ws_ask(&mut a, json!({"id": 2, "command": "subscribe", "accounts": [ACC], "books": [], "streams": ["transactions_proposed"]})).await;
+    assert_eq!(r["status"], "success", "{r}");
+    let subs = e.live[0].st.ws_subs.lock().unwrap().clone();
+    assert!(
+        subs.iter().any(|(_, v)| v["accounts"] == json!([ACC])
+            && v["streams"] == json!(["transactions_proposed"])),
+        "{subs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_requests_follow_the_same_routing_as_http() {
+    let e = env(1, false).await;
+    let mut ws = ws_connect(&e).await;
+    // A ledger in a range: answered by the router from the range node, in the WebSocket format.
+    let r = ws_ask(
+        &mut ws,
+        json!({"id": 10, "command": "account_info", "account": ACC, "ledger_index": 100}),
+    )
+    .await;
+    assert_eq!(
+        (r["status"].as_str(), r["type"].as_str()),
+        (Some("success"), Some("response")),
+        "{r}"
+    );
+    assert_eq!(r["result"]["node"], "rangeA");
+    assert!(r["result"].get("status").is_none());
+    // A ledger in the live window: passed to the client's own live node untouched.
+    let before = e.live[0].count("account_info");
+    let r = ws_ask(
+        &mut ws,
+        json!({"id": 11, "command": "account_info", "account": ACC, "ledger_index": 1500}),
+    )
+    .await;
+    assert_eq!(r["result"]["node"], "live0", "{r}");
+    assert_eq!(e.live[0].count("account_info"), before + 1);
+    // A ledger nobody holds: the error in xrpld's flat WebSocket form.
+    let e2 = env_with(1, false, Some(1200)).await;
+    let mut ws2 = ws_connect(&e2).await;
+    let r = ws_ask(
+        &mut ws2,
+        json!({"id": 12, "command": "account_info", "account": ACC, "ledger_index": 1150}),
+    )
+    .await;
+    assert_eq!(
+        (r["status"].as_str(), r["error"].as_str()),
+        (Some("error"), Some("lgrNotFound")),
+        "{r}"
+    );
+    assert_eq!(r["id"], 12);
+    // account_tx across the ranges and the live nodes, paged over the socket.
+    let mut got = Vec::new();
+    let mut marker: Option<Value> = None;
+    for i in 0..6 {
+        let mut q = json!({"id": 20 + i, "command": "account_tx", "account": ACC, "limit": 10});
+        if let Some(m) = &marker {
+            q["marker"] = m.clone();
+        }
+        let r = ws_ask(&mut ws, q).await;
+        assert_eq!(r["status"], "success", "{r}");
+        got.extend(hashes(&r["result"]));
+        match r["result"].get("marker") {
+            Some(m) => marker = Some(m.clone()),
+            None => break,
+        }
+    }
+    assert_eq!(got.len(), 30);
+    // tx by hash: found in a range, over the socket.
+    let hash = rows(ACC, 600..601, "B")[0].3.clone();
+    let r = ws_ask(
+        &mut ws,
+        json!({"id": 40, "command": "tx", "transaction": hash}),
+    )
+    .await;
+    assert_eq!(r["result"]["node"], "rangeB", "{r}");
+    // ping is the router's.
+    let r = ws_ask(&mut ws, json!({"id": 41, "command": "ping"})).await;
+    assert_eq!(r["status"], "success");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_closes_when_its_node_goes_away() {
+    use futures_util::{SinkExt, StreamExt};
+    let e = env(1, false).await;
+    let mut ws = ws_connect(&e).await;
+    ws_ask(
+        &mut ws,
+        json!({"id": 1, "command": "subscribe", "streams": ["ledger"]}),
+    )
+    .await;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        json!({"id": 2, "command": "close_me"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    // The subscription died with the node's connection: the client must be told by being closed.
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                None
+                | Some(Err(_))
+                | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        end.is_ok(),
+        "the client socket stayed open after its upstream connection closed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_client_cannot_make_the_router_hold_unbounded_data() {
+    use futures_util::SinkExt;
+    let e = env(1, false).await;
+    let mut ws = ws_connect(&e).await;
+    // Many requests the router answers itself, and nobody reading: the router never queues more than
+    // 64 at a time, and refuses the rest.
+    for i in 0..400u64 {
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"id": 1000 + i, "command": "account_tx", "account": ACC, "limit": 400})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    }
+    // The router still answers a new connection promptly.
+    let mut ws2 = ws_connect(&e).await;
+    let r = ws_ask(&mut ws2, json!({"id": 1, "command": "ping"})).await;
+    assert_eq!(r["status"], "success");
 }
