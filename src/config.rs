@@ -52,6 +52,11 @@ pub struct LiveCfg {
     pub nodes: Vec<NodeSpec>,
     /// Oldest ledger the live nodes serve. When absent it is read from their `complete_ledgers`.
     pub first: Option<u32>,
+    /// A live node must report `full`, `proposing` or `validating`. When false, a node whose newest
+    /// validated ledger is under a minute old also counts (for example an amendment-blocked node,
+    /// which still serves validated ledgers but cannot submit).
+    #[serde(default = "default_true")]
+    pub require_full: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,6 +115,9 @@ impl Default for UpstreamCfg {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_listen() -> String {
     "0.0.0.0:5006".into()
 }

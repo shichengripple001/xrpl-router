@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    Live,
+    Live { require_full: bool },
     Range { first: u32, last: u32 },
     Nft,
 }
@@ -236,11 +236,13 @@ pub async fn poll_node(up: &Upstream, node: &Node) {
                 .or_else(|| complete.last().map(|r| r.1))
                 .unwrap_or(0);
             let state = info["server_state"].as_str().unwrap_or("");
+            let age = info["validated_ledger"]["age"].as_u64().unwrap_or(u64::MAX);
             node.validated.store(validated, Ordering::Relaxed);
             let ok = match node.kind {
-                Kind::Live => {
-                    (state.is_empty() || matches!(state, "full" | "proposing" | "validating"))
-                        && validated > 0
+                Kind::Live { require_full } => {
+                    let serving =
+                        state.is_empty() || matches!(state, "full" | "proposing" | "validating");
+                    validated > 0 && (serving || (!require_full && age <= 60))
                 }
                 Kind::Range { first, last } => {
                     complete.iter().any(|(a, b)| *a <= first && *b >= last)

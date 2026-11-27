@@ -64,7 +64,13 @@ impl Router {
         ranges.sort_by_key(|r| r.first);
         Router {
             up,
-            live: Pool::new(&cfg.live.nodes, NodeKind::Live, inflight),
+            live: Pool::new(
+                &cfg.live.nodes,
+                NodeKind::Live {
+                    require_full: cfg.live.require_full,
+                },
+                inflight,
+            ),
             ranges,
             nft: cfg
                 .nft
