@@ -1,6 +1,6 @@
 use crate::config::NodeSpec;
 use serde_json::{json, Map, Value};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -23,6 +23,9 @@ pub struct Node {
     /// `complete_ledgers` as the node reports it.
     pub complete: RwLock<Vec<(u32, u32)>>,
     pub sem: Semaphore,
+    /// Client requests sent to this node, and how many of them failed or came back busy.
+    pub requests: AtomicU64,
+    pub failures: AtomicU64,
 }
 
 pub struct Pool {
@@ -44,6 +47,8 @@ impl Pool {
                     validated: AtomicU32::new(0),
                     complete: RwLock::new(Vec::new()),
                     sem: Semaphore::new(max_inflight),
+                    requests: AtomicU64::new(0),
+                    failures: AtomicU64::new(0),
                 })
             })
             .collect();

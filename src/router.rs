@@ -574,6 +574,8 @@ impl Router {
                         "node": n.name,
                         "healthy": n.healthy.load(std::sync::atomic::Ordering::Relaxed),
                         "validated": n.validated.load(std::sync::atomic::Ordering::Relaxed),
+                        "requests": n.requests.load(std::sync::atomic::Ordering::Relaxed),
+                        "failures": n.failures.load(std::sync::atomic::Ordering::Relaxed),
                     })
                 })
                 .collect()
