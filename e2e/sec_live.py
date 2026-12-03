@@ -403,6 +403,47 @@ def sec_G2():
     info("live node A restarted; it needs a few minutes to sync")
 
 
+def sec_G3():
+    """Live node A is paused (so it stops answering, then comes back behind): the router must keep
+    answering, never move `validated` backwards, and take A back once it has caught up."""
+    section("G. a live node freezes and comes back behind")
+    pid = int(sh("cat " + TOPO["live"]["A"]["pid_file"]))
+    a_url = TOPO["live"]["A"]["rpc"].rstrip("/")
+    seen, errs, stop = [], collections.Counter(), [False]
+
+    def load():
+        while not stop[0]:
+            r = rpc(RT_LIVE, "ledger", {"ledger_index": "validated"})
+            if r.get("status") != "success":
+                errs[r.get("error")] += 1
+            t = status(RT_LIVE)
+            seen.append((time.time(), t["validated"]))
+            time.sleep(0.3)
+    th = threading.Thread(target=load)
+    th.start()
+    sh(f"kill -STOP {pid}")
+    time.sleep(20)
+    st = status(RT_LIVE)
+    a = [n for n in st["live"] if n["node"].rstrip("/") == a_url]
+    check("a frozen node is marked unhealthy and the router keeps answering", a and not a[0]["healthy"] and not errs, f"errors {dict(errs)}, A {a and a[0]['healthy']}")
+    sh(f"kill -CONT {pid}")
+    back = None
+    t0 = time.time()
+    while time.time() - t0 < 120:
+        st = status(RT_LIVE)
+        a = [n for n in st["live"] if n["node"].rstrip("/") == a_url]
+        if a and a[0]["healthy"] and a[0]["validated"] >= (st["validated"] or 0):
+            back = time.time() - t0
+            break
+        time.sleep(1)
+    stop[0] = True
+    th.join()
+    vals = [v for _, v in seen if v]
+    check("the validated ledger never moved backwards while the node froze and returned", all(b >= a for a, b in zip(vals, vals[1:])), f"{len(vals)} samples {vals[0]}..{vals[-1]}")
+    check("no request failed during the freeze or the catch-up", not errs, str(dict(errs)))
+    check("the node is taken back once it has caught up", back is not None, f"after {back and round(back)}s")
+
+
 # ================================================================ H. failures
 def sec_H():
     setup()

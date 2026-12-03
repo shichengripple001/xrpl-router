@@ -139,6 +139,16 @@ impl Pool {
             .min()
     }
 
+    /// The newest ledger any healthy node has validated.
+    pub fn max_validated(&self) -> Option<u32> {
+        self.nodes
+            .iter()
+            .filter(|n| n.healthy.load(Ordering::Relaxed))
+            .map(|n| n.validated.load(Ordering::Relaxed))
+            .max()
+            .filter(|v| *v > 0)
+    }
+
     /// Oldest ledger that every healthy node holds without a gap up to its tip.
     pub fn first_held_by_all(&self) -> Option<u32> {
         self.nodes
@@ -310,4 +320,18 @@ pub fn spawn_poller(up: Arc<Upstream>, node: Arc<Node>) {
             tokio::time::sleep(up.poll).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replicas_that_disagree_serve_only_what_both_hold() {
+        // Replica 1 holds 100-500, replica 2 only 300-600 and 700-800: a ledger one of them lacks
+        // is not served by the group (the router would otherwise send it to a node without it).
+        let both = intersect(&[(100, 500)], &[(300, 600), (700, 800)]);
+        assert_eq!(both, vec![(300, 500)]);
+        assert!(intersect(&[(1, 10)], &[(20, 30)]).is_empty());
+    }
 }

@@ -1276,3 +1276,30 @@ async fn reload_switches_the_nodes_without_dropping_clients() {
     assert!(e.app.reload(&bad).await.is_err());
     assert_eq!(e.app.router.status()["config_generation"], 1);
 }
+
+#[tokio::test]
+async fn validated_does_not_go_back_when_a_node_returns_behind() {
+    use std::sync::atomic::Ordering;
+    let e = env_uneven_live().await;
+    assert_eq!(e.app.router.validated(), Some(2000));
+    let live = e.app.router.topo().live.nodes.clone();
+    // One node comes back behind: the others still have 2000, so it stays 2000.
+    live[1].validated.store(1990, Ordering::Relaxed);
+    assert_eq!(e.app.router.validated(), Some(2000));
+    // A request for the validated ledger goes to the node that has it, not the one behind.
+    let r = call(
+        &e,
+        "account_info",
+        json!({"account": ACC, "ledger_index": "validated"}),
+    )
+    .await;
+    assert_eq!(r["node"], "live0", "{r}");
+    // Every healthy node is behind the old value (all restarted): it starts from what they have.
+    // (the pollers put the real values back every second, so set both just before asking)
+    live[0].validated.store(1995, Ordering::Relaxed);
+    live[1].validated.store(1990, Ordering::Relaxed);
+    assert_eq!(e.app.router.validated(), Some(1990));
+    live[0].validated.store(2001, Ordering::Relaxed);
+    live[1].validated.store(2001, Ordering::Relaxed);
+    assert_eq!(e.app.router.validated(), Some(2001));
+}

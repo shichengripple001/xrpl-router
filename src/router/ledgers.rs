@@ -3,6 +3,7 @@
 use crate::config::{Config, NodeSpec};
 use crate::nodes::{Kind, Node, Pool};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// A group of nodes a request can go to.
@@ -35,6 +36,8 @@ pub struct Topo {
     pub ranges: Vec<RangeGroup>,
     pub nft: Option<Pool>,
     live_first_cfg: Option<u32>,
+    /// The newest `validated` handed out; it does not go back when a node that fell behind returns.
+    validated_floor: AtomicU32,
 }
 
 impl Topo {
@@ -76,6 +79,10 @@ impl Topo {
                 .collect(),
             nft: cfg.nft.as_ref().map(|n| pool(&n.nodes, Kind::Nft)),
             live_first_cfg: cfg.live.first,
+            validated_floor: AtomicU32::new(
+                old.map(|t| t.validated_floor.load(Ordering::Relaxed))
+                    .unwrap_or(0),
+            ),
         }
     }
 
@@ -97,9 +104,17 @@ impl Topo {
         }
     }
 
-    /// Newest validated ledger every healthy live node has.
+    /// Newest validated ledger every healthy live node has. A node that returns behind does not pull
+    /// it back (clients expect it never to go down): requests for the newer ledgers go to the nodes
+    /// that hold them. If no healthy node reaches the old value (all restarted behind), it restarts
+    /// from what they have.
     pub fn validated(&self) -> Option<u32> {
-        self.live.min_validated()
+        let min = self.live.min_validated()?;
+        let best = self.live.max_validated().unwrap_or(min);
+        let floor = self.validated_floor.load(Ordering::Relaxed);
+        let v = if floor <= best { min.max(floor) } else { min };
+        self.validated_floor.store(v, Ordering::Relaxed);
+        Some(v)
     }
 
     /// Oldest ledger the live nodes serve: from here on, every ledger is held by at least one healthy
