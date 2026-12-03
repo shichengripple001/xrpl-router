@@ -50,15 +50,38 @@ async fn env_with(nodes_live: usize, nft: bool, live_first: Option<u32>) -> Env 
 }
 
 async fn env_cfg(nodes_live: usize, nft: bool, live_first: Option<u32>, trust: bool) -> Env {
+    env_full(nodes_live, nft, live_first, trust, false).await
+}
+
+/// Two live nodes that do not hold the same history: live0 1000..=2000, live1 only 1500..=2000 (as
+/// after a restart). live0 also has transactions at 1200..1206 and a ledger hash at 1200.
+async fn env_uneven_live() -> Env {
+    env_full(2, false, None, false, true).await
+}
+
+async fn env_full(
+    nodes_live: usize,
+    nft: bool,
+    live_first: Option<u32>,
+    trust: bool,
+    uneven: bool,
+) -> Env {
     let mut live = Vec::new();
     for i in 0..nodes_live {
+        let short = uneven && i == 1;
+        let mut r = rows(ACC, 1500..1510, "L");
+        let mut h = vec![("11".repeat(32), 1800)];
+        if uneven && i == 0 {
+            r.extend(rows(ACC, 1200..1206, "X"));
+            h.push(("44".repeat(32), 1200));
+        }
         live.push(
             spawn_mock(MockSpec {
                 name: if i == 0 { "live0" } else { "live1" },
-                complete: vec![(1000, 2000)],
+                complete: vec![(if short { 1500 } else { 1000 }, 2000)],
                 validated: 2000,
-                rows: rows(ACC, 1500..1510, "L"),
-                hashes: vec![("11".repeat(32), 1800)],
+                rows: r,
+                hashes: h,
             })
             .await,
         );
@@ -316,6 +339,67 @@ async fn account_tx_pages_oldest_first_and_with_odd_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn account_tx_builds_markers_from_binary_rows_too() {
+    // One group per page, so every page ends on a group boundary and the router builds the marker
+    // from the next group's first row: JSON `meta`, api v1 binary `meta`, api v2 binary `meta_blob`.
+    let e = env(1, false).await;
+    for (api, binary) in [(1, false), (1, true), (2, true)] {
+        let mut ledgers: Vec<u64> = Vec::new();
+        let mut marker: Option<Value> = None;
+        for _ in 0..10 {
+            let mut p = json!({"account": ACC, "limit": 10, "api_version": api, "binary": binary});
+            if let Some(m) = &marker {
+                p["marker"] = m.clone();
+            }
+            let r = call(&e, "account_tx", p).await;
+            assert_eq!(r["status"], "success", "api {api} binary {binary}: {r}");
+            ledgers.extend(
+                r["transactions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["ledger_index"].as_u64().unwrap()),
+            );
+            match r.get("marker") {
+                Some(m) => marker = Some(m.clone()),
+                None => break,
+            }
+        }
+        assert_eq!(ledgers.len(), 30, "api {api} binary {binary}: {ledgers:?}");
+        let mut sorted = ledgers.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        sorted.dedup();
+        assert_eq!(ledgers, sorted, "api {api} binary {binary}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_tx_page_across_several_groups_at_once() {
+    // A page bigger than all three groups together: every group's rows, in order, no marker.
+    let e = env(1, false).await;
+    for forward in [false, true] {
+        let r = call(
+            &e,
+            "account_tx",
+            json!({"account": ACC, "limit": 400, "forward": forward}),
+        )
+        .await;
+        let ledgers: Vec<u64> = hashes(&r)
+            .iter()
+            .map(|h| u64::from_str_radix(h, 16).unwrap() >> 8)
+            .collect();
+        assert_eq!(ledgers.len(), 30, "{r}");
+        let mut sorted = ledgers.clone();
+        sorted.sort();
+        if !forward {
+            sorted.reverse();
+        }
+        assert_eq!(ledgers, sorted);
+        assert!(r.get("marker").is_none(), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn account_tx_respects_ledger_bounds() {
     let e = env(1, false).await;
     let r = call(
@@ -368,6 +452,12 @@ async fn tx_is_found_in_a_range_and_cached() {
     );
     let r = call(&e, "tx", json!({"transaction": "AB".repeat(32)})).await;
     assert_eq!(r["error"], "txnNotFound", "{r}");
+    // Asked again: the live node is asked (it may have been validated since), the ranges are not.
+    let (a, b, l) = (e.a.count("tx"), e.b.count("tx"), e.live[0].count("tx"));
+    let r = call(&e, "tx", json!({"transaction": "AB".repeat(32)})).await;
+    assert_eq!(r["error"], "txnNotFound", "{r}");
+    assert_eq!((e.a.count("tx"), e.b.count("tx")), (a, b), "no new search");
+    assert_eq!(e.live[0].count("tx"), l + 1);
     // A CTID names its ledger, so only that group is asked.
     let ctid = format!("{:016X}", (0xCu64 << 60) | (700u64 << 32));
     let b_before = e.b.count("tx");
@@ -404,6 +494,14 @@ async fn ledger_hash_finds_the_group_once() {
     assert_eq!(r["node"], "live0", "{r}");
     let r = call(&e, "ledger", json!({"ledger_hash": "33".repeat(32)})).await;
     assert_eq!(r["error"], "lgrNotFound");
+    let (a, b) = (e.a.count("ledger"), e.b.count("ledger"));
+    let r = call(&e, "ledger", json!({"ledger_hash": "33".repeat(32)})).await;
+    assert_eq!(r["error"], "lgrNotFound");
+    assert_eq!(
+        (e.a.count("ledger"), e.b.count("ledger")),
+        (a, b),
+        "an unknown hash is not searched for again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -588,6 +686,23 @@ async fn the_router_leaves_permissions_and_limits_to_xrpld() {
     assert_eq!(r["error"], "noPermission", "{r}");
     assert_eq!(
         e3.live[0].count("forbidden_probe") + e3.live[1].count("forbidden_probe"),
+        1
+    );
+    let s3 = e3.app.router.status();
+    assert!(
+        s3["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["failures"] == 0),
+        "{s3}"
+    );
+    // A client over xrpld's load limit (a bare 503 for its forwarded address) gets xrpld's slowDown:
+    // not retried on another node, which would charge the client again, and not a node failure.
+    let r = call(&e3, "overload_probe", json!({})).await;
+    assert_eq!(r["error"], "slowDown", "{r}");
+    assert_eq!(
+        e3.live[0].count("overload_probe") + e3.live[1].count("overload_probe"),
         1
     );
     let s3 = e3.app.router.status();
@@ -918,4 +1033,163 @@ async fn admin_methods_never_reach_a_node() {
     )
     .await;
     assert_eq!(e.a.count("account_info"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_nodes_with_different_history_each_serve_what_they_hold() {
+    let e = env_uneven_live().await;
+    let s = e.app.router.status();
+    // The live window starts where any live node's history starts, not where all of them have it.
+    assert_eq!(s["live_first"], 1000, "{s}");
+    assert_eq!(s["live_all_from"], 1500, "{s}");
+    // A ledger only live0 holds: always live0, never live1 (round robin would alternate).
+    for _ in 0..6 {
+        let r = call(
+            &e,
+            "account_info",
+            json!({"account": ACC, "ledger_index": 1200}),
+        )
+        .await;
+        assert_eq!(r["node"], "live0", "{r}");
+    }
+    assert!(
+        e.live[1].calls_of("account_info").is_empty(),
+        "live1 lacks 1200: never asked"
+    );
+    // A ledger both hold: either may answer.
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..6 {
+        let r = call(
+            &e,
+            "account_info",
+            json!({"account": ACC, "ledger_index": 1600 + i}),
+        )
+        .await;
+        seen.insert(r["node"].as_str().unwrap().to_string());
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    // account_tx across the live window: every row, in order, and live1 only asked about its own part.
+    let mut all = Vec::new();
+    let mut marker: Option<Value> = None;
+    for _ in 0..10 {
+        let mut p = json!({"account": ACC, "limit": 10, "ledger_index_min": 1000});
+        if let Some(m) = &marker {
+            p["marker"] = m.clone();
+        }
+        let r = call(&e, "account_tx", p).await;
+        assert_eq!(r["status"], "success", "{r}");
+        all.extend(hashes(&r));
+        match r.get("marker") {
+            Some(m) => marker = Some(m.clone()),
+            None => break,
+        }
+    }
+    let ledgers: Vec<u64> = all
+        .iter()
+        .map(|h| u64::from_str_radix(h, 16).unwrap() >> 8)
+        .collect();
+    assert_eq!(
+        ledgers.len(),
+        16,
+        "10 rows both hold, 6 only live0 holds: {ledgers:?}"
+    );
+    let mut sorted = ledgers.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    sorted.dedup();
+    assert_eq!(ledgers, sorted);
+    for p in e.live[1].calls_of("account_tx") {
+        assert!(
+            p["ledger_index_min"].as_u64().unwrap() >= 1500,
+            "live1 asked outside its history: {p}"
+        );
+    }
+    // A transaction and a ledger hash only live0 holds are found, whichever live node is asked first.
+    let tx = rows(ACC, 1203..1204, "X")[0].3.clone();
+    for _ in 0..4 {
+        let r = call(
+            &e,
+            "tx",
+            json!({"transaction": tx, "binary": false, "x": rand_tag()}),
+        )
+        .await;
+        assert_eq!(r["node"], "live0", "{r}");
+    }
+    for _ in 0..4 {
+        let r = call(
+            &e,
+            "account_info",
+            json!({"account": ACC, "ledger_hash": "44".repeat(32), "x": rand_tag()}),
+        )
+        .await;
+        assert_eq!(r["node"], "live0", "{r}");
+    }
+    // Over WebSocket a client pinned to either live node gets the ledger only live0 holds.
+    for _ in 0..4 {
+        let mut ws = ws_connect(&e).await;
+        let r = ws_ask(
+            &mut ws,
+            json!({"id": 7, "command": "account_info", "account": ACC, "ledger_index": 1201}),
+        )
+        .await;
+        assert_eq!(r["result"]["node"], "live0", "{r}");
+    }
+}
+
+/// A value that makes each request distinct, so no answer comes from the cache.
+fn rand_tag() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_node_whose_complete_ledgers_trails_its_validated_ledger_still_serves_the_newest() {
+    // xrpld's complete_ledgers can lag its validated ledger by a ledger or two.
+    let live = spawn_mock(MockSpec {
+        name: "live0",
+        complete: vec![(1000, 1998)],
+        validated: 2000,
+        rows: rows(ACC, 1995..2001, "T"),
+        hashes: vec![],
+    })
+    .await;
+    let toml = format!(
+        "listen = \"127.0.0.1:0\"\n[live]\nnodes = [\"{}\"]\n[upstream]\npoll_ms = 600000\n",
+        live.url
+    );
+    let cfg: Config = toml::from_str(&toml).unwrap();
+    let app = App::new(&cfg);
+    app.start_pollers().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = build(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, serve).await.unwrap() });
+    let url = format!("http://{addr}");
+    let post = |m: &'static str, p: Value| {
+        let url = url.clone();
+        async move {
+            let r: Value = reqwest::Client::new()
+                .post(&url)
+                .json(&json!({"method": m, "params": [p]}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            r["result"].clone()
+        }
+    };
+    let r = post("account_tx", json!({"account": ACC, "limit": 10})).await;
+    assert_eq!(r["status"], "success", "{r}");
+    assert_eq!(hashes(&r).len(), 6, "{r}");
+    // The newest validated ledger goes to the node (the fake node itself only answers what its
+    // complete_ledgers lists), not "no node available".
+    let r = post(
+        "account_info",
+        json!({"account": ACC, "ledger_index": 2000}),
+    )
+    .await;
+    assert_ne!(r["error"], "noNetwork", "{r}");
+    assert_eq!(live.count("account_info"), 1);
 }

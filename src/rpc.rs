@@ -35,6 +35,28 @@ pub fn no_upstream(method: &str, params: &Params) -> Value {
     )
 }
 
+/// xrpld's answer to a client over its load limit.
+pub fn slow_down(method: &str, params: &Params) -> Value {
+    error(
+        "slowDown",
+        10,
+        "You are placing too much load on the server.",
+        method,
+        params,
+    )
+}
+
+/// xrpld's answer when it (here: the router, for a node or a search) has no capacity left.
+pub fn too_busy(method: &str, params: &Params) -> Value {
+    error(
+        "tooBusy",
+        9,
+        "The server is too busy to help you now.",
+        method,
+        params,
+    )
+}
+
 pub fn is_error(result: &Value) -> bool {
     result.get("status").and_then(Value::as_str) == Some("error") || result.get("error").is_some()
 }
@@ -148,10 +170,14 @@ pub fn ctid_ledger(ctid: &str) -> Option<u32> {
     Some(((v >> 32) & 0x0FFF_FFFF) as u32)
 }
 
-/// Parse an HTTP JSON-RPC body: `{"method": ..., "params": [{...}]}`.
-pub fn parse_http(body: &Value) -> Result<(String, Params), Value> {
+/// Parse an HTTP JSON-RPC body: `{"method": ..., "params": [{...}]}`. Takes the body, so the
+/// parameters are moved out, not copied.
+pub fn parse_http(body: Value) -> Result<(String, Params), Value> {
     let empty = Params::new();
-    let Some(method) = body.get("method").and_then(Value::as_str) else {
+    let Value::Object(mut body) = body else {
+        return Err(invalid_params("expected an object", "", &empty));
+    };
+    let Some(Value::String(method)) = body.remove("method") else {
         return Err(error(
             "missingCommand",
             0,
@@ -160,27 +186,16 @@ pub fn parse_http(body: &Value) -> Result<(String, Params), Value> {
             &empty,
         ));
     };
-    let params = match body.get("params") {
+    let bad = |method: &str| invalid_params("params must hold one object.", method, &Params::new());
+    let params = match body.remove("params") {
         None | Some(Value::Null) => Params::new(),
         Some(Value::Array(a)) if a.is_empty() => Params::new(),
-        Some(Value::Array(a)) if a.len() == 1 => match &a[0] {
-            Value::Object(m) => m.clone(),
-            _ => {
-                return Err(invalid_params(
-                    "params must hold one object.",
-                    method,
-                    &empty,
-                ))
-            }
+        Some(Value::Array(mut a)) if a.len() == 1 => match a.pop() {
+            Some(Value::Object(m)) => m,
+            _ => return Err(bad(&method)),
         },
-        Some(Value::Object(m)) => m.clone(),
-        _ => {
-            return Err(invalid_params(
-                "params must hold one object.",
-                method,
-                &empty,
-            ))
-        }
+        Some(Value::Object(m)) => m,
+        _ => return Err(bad(&method)),
     };
-    Ok((method.to_string(), params))
+    Ok((method, params))
 }

@@ -28,10 +28,13 @@ nodes = ["http://10.0.3.5:5005", "http://10.0.3.6:5005"]
 
 [cache]
 ttl_ms = 1000          # server_info, server_state, fee, ledger_current, ledger_closed
-immutable_mb = 256     # answers about validated ledgers, which never change
+immutable_mb = 256     # answers about validated ledgers, which never change (kept as JSON text)
+not_found_ms = 60000   # a hash no node group holds is not searched for again for this long
 
 [upstream]
 timeout_ms = 30000
 max_inflight = 400     # requests in flight to one node
 poll_ms = 1000         # how often each node is asked for server_info
 retries = 1            # other nodes tried when one fails or says tooBusy
+queue_ms = 2000        # wait for a free slot on a node, then it counts as busy
+max_searches = 64      # hash searches that ask every group at once, running at the same time

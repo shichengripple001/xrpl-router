@@ -66,16 +66,6 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
     Json(app.router.status())
 }
 
-async fn one(app: &App, body: &Value, ip: &str) -> Value {
-    match rpc::parse_http(body) {
-        Ok((method, params)) => {
-            let result = app.router.handle(&method, params, Some(ip)).await;
-            json!({ "result": result })
-        }
-        Err(e) => json!({ "result": e }),
-    }
-}
-
 async fn rpc_handler(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -83,14 +73,37 @@ async fn rpc_handler(
     body: Bytes,
 ) -> Response {
     let ip = client_ip(&headers, &peer, app.trust_forwarded_for);
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return (StatusCode::BAD_REQUEST, "invalid JSON").into_response();
-    };
-    match v {
-        Value::Array(items) => {
-            let out = join_all(items.iter().map(|b| one(&app, b, &ip))).await;
-            Json(Value::Array(out)).into_response()
+    // One request the router can read: route it. Anything else (bad JSON, an array, no usable
+    // `method`) goes to a live node unread, and the client gets xrpld's own status and body.
+    let parsed = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .filter(Value::is_object)
+        .and_then(|v| rpc::parse_http(v).ok());
+    if let Some((method, params)) = parsed {
+        let r = app.router.handle(&method, params, Some(&ip)).await;
+        return (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            r.http_body(),
+        )
+            .into_response();
+    }
+    let r = &app.router;
+    match r.up.call_raw(&r.live, body, Some(&ip)).await {
+        Ok((status, b, ctype)) => {
+            let mut resp = (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                b,
+            )
+                .into_response();
+            if let Some(ct) = ctype.and_then(|c| c.parse().ok()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, ct);
+            }
+            resp
         }
-        other => Json(one(&app, &other, &ip).await).into_response(),
+        Err(e) => {
+            tracing::warn!("unread request: {e}");
+            Json(json!({ "result": rpc::no_upstream("", &rpc::Params::new()) })).into_response()
+        }
     }
 }

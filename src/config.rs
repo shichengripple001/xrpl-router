@@ -83,6 +83,10 @@ pub struct CacheCfg {
     /// Size limit of the cache of answers about validated ledgers (they never change).
     #[serde(default = "default_imm")]
     pub immutable_mb: u64,
+    /// How long "no node group holds this hash" is remembered, so asking again for a hash that does
+    /// not exist does not ask every group again. The live nodes are still asked every time.
+    #[serde(default = "default_not_found")]
+    pub not_found_ms: u64,
 }
 
 impl Default for CacheCfg {
@@ -90,6 +94,7 @@ impl Default for CacheCfg {
         Self {
             ttl_ms: default_ttl(),
             immutable_mb: default_imm(),
+            not_found_ms: default_not_found(),
         }
     }
 }
@@ -106,6 +111,15 @@ pub struct UpstreamCfg {
     /// Extra nodes tried when one fails or says it is busy.
     #[serde(default = "default_retries")]
     pub retries: usize,
+    /// How long a request waits for one of a node's `max_inflight` slots before that node counts as
+    /// busy (`tooBusy`, and another replica is tried).
+    #[serde(default = "default_queue")]
+    pub queue_ms: u64,
+    /// Searches by hash that ask every node group at once (`tx`, `ledger` by hash, when the live nodes
+    /// do not have it), running at the same time. Beyond this a search waits `queue_ms`, then gets
+    /// `tooBusy`: hashes that do not exist cannot multiply into load on every range node.
+    #[serde(default = "default_searches")]
+    pub max_searches: usize,
 }
 
 impl Default for UpstreamCfg {
@@ -115,6 +129,8 @@ impl Default for UpstreamCfg {
             max_inflight: default_inflight(),
             poll_ms: default_poll(),
             retries: default_retries(),
+            queue_ms: default_queue(),
+            max_searches: default_searches(),
         }
     }
 }
@@ -142,6 +158,15 @@ fn default_poll() -> u64 {
 }
 fn default_retries() -> usize {
     1
+}
+fn default_queue() -> u64 {
+    2000
+}
+fn default_searches() -> usize {
+    64
+}
+fn default_not_found() -> u64 {
+    60_000
 }
 
 impl Config {

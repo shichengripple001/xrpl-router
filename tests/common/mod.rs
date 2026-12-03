@@ -122,6 +122,15 @@ async fn rpc(
         st.calls.lock().unwrap().push((method, p));
         return (axum::http::StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
+    // Like xrpld, refuse a client over its load limit with a bare 503.
+    if method == "overload_probe" {
+        st.calls.lock().unwrap().push((method, p));
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "Server is overloaded",
+        )
+            .into_response();
+    }
     Json(json!({ "result": call(&st, &method, &p) })).into_response()
 }
 
@@ -228,8 +237,14 @@ fn account_tx(st: &St, p: &Value) -> Value {
         .iter()
         .take(limit)
         .map(|r| {
-            json!({ "ledger_index": r.1, "meta": { "TransactionIndex": r.2 },
-                         "tx": { "hash": r.3, "ledger_index": r.1 }, "validated": true })
+            // Binary rows, as xrpld gives them: metadata as hex, under `meta_blob` from api v2 on.
+            let blob = format!("201C{:08X}E5", r.2);
+            match (p["binary"].as_bool() == Some(true), p["api_version"].as_u64() == Some(2)) {
+                (true, true) => json!({ "ledger_index": r.1, "meta_blob": blob, "tx_blob": r.3, "validated": true }),
+                (true, false) => json!({ "ledger_index": r.1, "meta": blob, "tx_blob": r.3, "validated": true }),
+                _ => json!({ "ledger_index": r.1, "meta": { "TransactionIndex": r.2 },
+                             "tx": { "hash": r.3, "ledger_index": r.1 }, "validated": true }),
+            }
         })
         .collect();
     let mut out =

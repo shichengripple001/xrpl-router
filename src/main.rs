@@ -19,6 +19,7 @@ async fn main() {
                 .unwrap_or_else(|_| "xrpl_router=info".into()),
         )
         .init();
+    raise_open_files_limit();
     let args = Args::parse();
     let cfg = match Config::load(&args.config) {
         Ok(c) => c,
@@ -54,4 +55,32 @@ async fn main() {
     .with_graceful_shutdown(shutdown)
     .await
     .expect("server");
+}
+
+/// Every WebSocket client holds two sockets (its own and the router's to a live node), so the usual
+/// soft limit of 1024 open files stops the router at about 500 clients. Raise it to the hard limit.
+fn raise_open_files_limit() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed in.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return;
+        }
+        let was = l.rlim_cur;
+        if was < l.rlim_max {
+            l.rlim_cur = l.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &l) == 0 {
+                tracing::info!("open files limit raised from {was} to {}", l.rlim_cur);
+            }
+        }
+        if l.rlim_cur < 65536 {
+            tracing::warn!(
+                "open files limit is {}: each WebSocket client needs two; raise LimitNOFILE / ulimit -n",
+                l.rlim_cur
+            );
+        }
+    }
 }

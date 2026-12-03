@@ -25,11 +25,27 @@ type Upstream =
 /// Connect to a live node for one client. The node sees the client's address in
 /// `X-Forwarded-For` (it must list the router under `secure_gateway`), so its limits apply per
 /// client.
+/// Open the client's connection to a live node: every live node in turn, and up to three rounds with a
+/// short pause, so a burst of new clients that briefly outruns a node's accept rate still connects.
 async fn connect_live(router: &Router, ip: &str) -> Result<Upstream, String> {
+    let mut last = "no live node".to_string();
+    for round in 0..3u64 {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(500 * round)).await;
+        }
+        match connect_live_once(router, ip).await {
+            Ok(u) => return Ok(u),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn connect_live_once(router: &Router, ip: &str) -> Result<Upstream, String> {
     let mut tried = Vec::new();
     let mut last = "no live node".to_string();
     for _ in 0..router.live.nodes.len() {
-        let Some((idx, node)) = router.live.pick(&tried, 0) else {
+        let Some((idx, node)) = router.live.pick(&tried, 0, None) else {
             break;
         };
         tried.push(idx);
@@ -141,13 +157,13 @@ async fn client(app: Arc<App>, sock: WebSocket, ip: String) {
                 match (call, parsed) {
                     (Some((command, params)), Some(req)) => {
                         let Ok(permit) = inflight.clone().try_acquire_owned() else {
-                            let e = rpc::error("slowDown", 10, "You are placing too much load on the server.", &command, &params);
+                            let e = rpc::slow_down(&command, &params);
                             let _ = out.send(text(&ws_reply(req.get("id"), e, &req)));
                             continue;
                         };
                         let (app2, out2, ip2) = (app.clone(), out.clone(), ip.clone());
                         tokio::spawn(async move {
-                            let result = app2.router.handle(&command, params, Some(&ip2)).await;
+                            let result = app2.router.handle(&command, params, Some(&ip2)).await.into_value();
                             let _ = out2.send(text(&ws_reply(req.get("id"), result, &req)));
                             drop(permit);
                         });

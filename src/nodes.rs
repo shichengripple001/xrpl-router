@@ -1,5 +1,9 @@
+//! The nodes the router knows: their health, the ledgers they hold, and groups of replicas.
+
 use crate::config::NodeSpec;
-use serde_json::{json, Map, Value};
+use crate::reply::Reply;
+use crate::upstream::Upstream;
+use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -26,6 +30,26 @@ pub struct Node {
     /// Client requests sent to this node, and how many of them failed or came back busy.
     pub requests: AtomicU64,
     pub failures: AtomicU64,
+}
+
+impl Node {
+    /// The ledgers the node holds, from its last `server_info`. `complete_ledgers` can trail the
+    /// node's own newest validated ledger by a ledger or two, so the newest range reaches at least that.
+    pub fn history(&self) -> Vec<(u32, u32)> {
+        let mut h = self.complete.read().unwrap().clone();
+        let v = self.validated.load(Ordering::Relaxed);
+        if let Some(last) = h.last_mut() {
+            if v > last.1 {
+                last.1 = v;
+            }
+        }
+        h
+    }
+
+    /// Does the node hold every ledger of `lo..=hi`?
+    pub fn holds(&self, lo: u32, hi: u32) -> bool {
+        self.history().iter().any(|&(a, b)| a <= lo && hi <= b)
+    }
 }
 
 pub struct Pool {
@@ -58,9 +82,15 @@ impl Pool {
         }
     }
 
-    /// Next node, round robin, skipping the ones in `tried`. Healthy nodes that hold at least
-    /// `min_validated` come first; if there are none, any untried node is better than failing.
-    pub fn pick(&self, tried: &[usize], min_validated: u32) -> Option<(usize, Arc<Node>)> {
+    /// Next node, round robin, skipping the ones in `tried` and the ones that do not hold every ledger
+    /// of `span`. Healthy nodes that have validated at least `min_validated` come first; if there are
+    /// none, any untried node that holds the span is better than failing.
+    pub fn pick(
+        &self,
+        tried: &[usize],
+        min_validated: u32,
+        span: Option<(u32, u32)>,
+    ) -> Option<(usize, Arc<Node>)> {
         let n = self.nodes.len();
         let start = self.rr.fetch_add(1, Ordering::Relaxed);
         for strict in [true, false] {
@@ -70,6 +100,11 @@ impl Pool {
                     continue;
                 }
                 let node = &self.nodes[idx];
+                if let Some((lo, hi)) = span {
+                    if !node.holds(lo, hi) {
+                        continue;
+                    }
+                }
                 if strict
                     && !(node.healthy.load(Ordering::Relaxed)
                         && node.validated.load(Ordering::Relaxed) >= min_validated)
@@ -94,12 +129,54 @@ impl Pool {
     }
 
     /// Oldest ledger that every healthy node holds without a gap up to its tip.
-    pub fn first_complete(&self) -> Option<u32> {
+    pub fn first_held_by_all(&self) -> Option<u32> {
         self.nodes
             .iter()
             .filter(|n| n.healthy.load(Ordering::Relaxed))
             .filter_map(|n| n.complete.read().unwrap().last().map(|r| r.0))
             .max()
+    }
+
+    /// Oldest ledger from which, up to the newest, every ledger is held by at least one healthy node.
+    /// A node restarted with a hole behind it does not shrink this, as long as another node still
+    /// holds what it lacks.
+    pub fn first_held_by_any(&self) -> Option<u32> {
+        let mut all: Vec<(u32, u32)> = self
+            .nodes
+            .iter()
+            .filter(|n| n.healthy.load(Ordering::Relaxed))
+            .flat_map(|n| n.history())
+            .collect();
+        all.sort();
+        // Merge, then the run that reaches the newest ledger.
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (a, b) in all {
+            match runs.last_mut() {
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                _ => runs.push((a, b)),
+            }
+        }
+        runs.last().map(|r| r.0)
+    }
+
+    /// Where, from `lo` on, the set of nodes holding a ledger changes: the starts of the nodes'
+    /// histories inside `lo..=hi`.
+    pub fn holder_changes(&self, lo: u32, hi: u32) -> Vec<u32> {
+        let mut v: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(|n| n.healthy.load(Ordering::Relaxed))
+            .flat_map(|n| {
+                n.history()
+                    .into_iter()
+                    .flat_map(|(a, b)| [a, b.saturating_add(1)])
+                    .collect::<Vec<_>>()
+            })
+            .filter(|&x| x > lo && x <= hi)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// Ledgers every node of the group holds, from their last `server_info`. A node that has not
@@ -158,123 +235,14 @@ pub fn parse_ranges(s: &str) -> Vec<(u32, u32)> {
     out
 }
 
-pub fn is_retriable(result: &Value) -> bool {
-    matches!(
-        result.get("error").and_then(Value::as_str),
-        Some("tooBusy" | "noNetwork" | "notReady" | "slowDown" | "noCurrent" | "amendmentBlocked")
-    )
-}
-
-pub struct Upstream {
-    pub http: reqwest::Client,
-    pub retries: usize,
-    pub poll: Duration,
-}
-
-impl Upstream {
-    pub fn new(timeout: Duration, poll: Duration, retries: usize) -> Upstream {
-        let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(256)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(timeout)
-            .build()
-            .expect("http client");
-        Upstream {
-            http,
-            retries,
-            poll,
-        }
-    }
-
-    /// One JSON-RPC call to one node. Returns the `result` object.
-    pub async fn call(
-        &self,
-        node: &Node,
-        method: &str,
-        params: &Map<String, Value>,
-        client_ip: Option<&str>,
-    ) -> Result<Value, String> {
-        let _permit = node.sem.acquire().await.map_err(|e| e.to_string())?;
-        let body = json!({ "method": method, "params": [Value::Object(params.clone())] });
-        let mut req = self.http.post(&node.rpc).json(&body);
-        if let Some(ip) = client_ip {
-            req = req.header("X-Forwarded-For", ip);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("{}: {e}", node.name))?;
-        let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("{}: {e}", node.name))?;
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(mut v) => match v.get_mut("result") {
-                Some(r) => Ok(r.take()),
-                None => Err(format!("{}: reply has no result", node.name)),
-            },
-            // xrpld answers a command the caller may not run with a bare 403 "Forbidden". That is an
-            // answer for the client, not a broken node.
-            Err(_)
-                if status == reqwest::StatusCode::FORBIDDEN
-                    || status == reqwest::StatusCode::UNAUTHORIZED =>
-            {
-                Ok(crate::rpc::error(
-                    "noPermission",
-                    6,
-                    "You don't have permission for this command.",
-                    method,
-                    params,
-                ))
-            }
-            Err(e) => Err(format!("{}: bad reply ({status}): {e}", node.name)),
-        }
-    }
-
-    /// A call that moves to another node of the pool when one fails or says it is busy.
-    pub async fn call_pool(
-        &self,
-        pool: &Pool,
-        method: &str,
-        params: &Map<String, Value>,
-        min_validated: u32,
-        client_ip: Option<&str>,
-        retry: bool,
-    ) -> Result<Value, String> {
-        let attempts = if retry { 1 + self.retries } else { 1 };
-        let mut tried: Vec<usize> = Vec::new();
-        let mut last: Result<Value, String> = Err("no node available".into());
-        for _ in 0..attempts {
-            let Some((idx, node)) = pool.pick(&tried, min_validated) else {
-                break;
-            };
-            tried.push(idx);
-            node.requests.fetch_add(1, Ordering::Relaxed);
-            match self.call(&node, method, params, client_ip).await {
-                Ok(r) if is_retriable(&r) => {
-                    node.failures.fetch_add(1, Ordering::Relaxed);
-                    last = Ok(r)
-                }
-                Ok(r) => return Ok(r),
-                Err(e) => {
-                    node.failures.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!("{e}");
-                    last = Err(e);
-                }
-            }
-        }
-        last
-    }
-}
-
 /// Ask a node for `server_info` and update what the router knows about it.
 pub async fn poll_node(up: &Upstream, node: &Node) {
     let r = tokio::time::timeout(
         Duration::from_secs(3),
-        up.call(node, "server_info", &Map::new(), None),
+        up.request(node, "server_info", &Map::new(), None),
     )
-    .await;
+    .await
+    .map(|r| r.map(Reply::into_value));
     let was = node.healthy.load(Ordering::Relaxed);
     let (healthy, why) = match r {
         Ok(Ok(res)) if res.get("status").and_then(Value::as_str) == Some("success") => {
