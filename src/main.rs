@@ -45,6 +45,7 @@ async fn main() {
         }
     };
     tracing::info!("listening on {}", cfg.listen);
+    tokio::spawn(reload_on_change(app.clone(), args.config.clone()));
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -81,6 +82,46 @@ fn raise_open_files_limit() {
                 "open files limit is {}: each WebSocket client needs two; raise LimitNOFILE / ulimit -n",
                 l.rlim_cur
             );
+        }
+    }
+}
+
+/// Reload the nodes from the config file on SIGHUP, or when the file changes (checked every 5 s, so an
+/// updated Kubernetes ConfigMap is picked up without a signal). A file that does not load leaves the
+/// running configuration as it is.
+async fn reload_on_change(app: std::sync::Arc<server::App>, path: PathBuf) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let stamp = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut seen = stamp(&path);
+    let mut hup = match signal(SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("no SIGHUP reload: {e}");
+            None
+        }
+    };
+    loop {
+        let why = tokio::select! {
+            _ = async { match hup.as_mut() { Some(h) => { h.recv().await; } None => std::future::pending().await } } => "SIGHUP",
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                let now = stamp(&path);
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                "config file changed"
+            }
+        };
+        match Config::load(&path) {
+            Ok(cfg) => match app.reload(&cfg).await {
+                Ok(msg) => tracing::info!("reloaded ({why}): {msg}"),
+                Err(e) => {
+                    tracing::warn!("reload ({why}) refused, keeping the running configuration: {e}")
+                }
+            },
+            Err(e) => {
+                tracing::warn!("reload ({why}) failed, keeping the running configuration: {e}")
+            }
         }
     }
 }

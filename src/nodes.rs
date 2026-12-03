@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Live { require_full: bool },
     Range,
@@ -30,9 +30,27 @@ pub struct Node {
     /// Client requests sent to this node, and how many of them failed or came back busy.
     pub requests: AtomicU64,
     pub failures: AtomicU64,
+    /// Removed from the configuration by a reload: its poller stops.
+    pub retired: AtomicBool,
 }
 
 impl Node {
+    pub fn new(spec: &NodeSpec, kind: Kind, max_inflight: usize) -> Arc<Node> {
+        Arc::new(Node {
+            name: spec.rpc().to_string(),
+            rpc: spec.rpc().to_string(),
+            ws: spec.ws(),
+            kind,
+            healthy: AtomicBool::new(true),
+            validated: AtomicU32::new(0),
+            complete: RwLock::new(Vec::new()),
+            sem: Semaphore::new(max_inflight),
+            requests: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
+        })
+    }
+
     /// The ledgers the node holds, from its last `server_info`. `complete_ledgers` can trail the
     /// node's own newest validated ledger by a ledger or two, so the newest range reaches at least that.
     pub fn history(&self) -> Vec<(u32, u32)> {
@@ -59,23 +77,16 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(specs: &[NodeSpec], kind: Kind, max_inflight: usize) -> Pool {
-        let nodes = specs
-            .iter()
-            .map(|s| {
-                Arc::new(Node {
-                    name: s.rpc().to_string(),
-                    rpc: s.rpc().to_string(),
-                    ws: s.ws(),
-                    kind,
-                    healthy: AtomicBool::new(true),
-                    validated: AtomicU32::new(0),
-                    complete: RwLock::new(Vec::new()),
-                    sem: Semaphore::new(max_inflight),
-                    requests: AtomicU64::new(0),
-                    failures: AtomicU64::new(0),
-                })
-            })
-            .collect();
+        Pool::of(
+            specs
+                .iter()
+                .map(|s| Node::new(s, kind, max_inflight))
+                .collect(),
+        )
+    }
+
+    /// A pool of nodes that already exist (a reload keeps a node's health and counters).
+    pub fn of(nodes: Vec<Arc<Node>>) -> Pool {
         Pool {
             nodes,
             rr: AtomicUsize::new(0),
@@ -291,9 +302,10 @@ pub async fn poll_node(up: &Upstream, node: &Node) {
     }
 }
 
+/// Poll a node until a reload removes it from the configuration.
 pub fn spawn_poller(up: Arc<Upstream>, node: Arc<Node>) {
     tokio::spawn(async move {
-        loop {
+        while !node.retired.load(Ordering::Relaxed) {
             poll_node(&up, &node).await;
             tokio::time::sleep(up.poll).await;
         }

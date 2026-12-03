@@ -4,7 +4,7 @@
 //! row that exists, so the router never invents one. It uses the marker a node gives, or, when a page
 //! fills up at a group's end, reads the first row of the next group to build one.
 
-use super::{Router, Span, Target};
+use super::{Router, Span, Target, Topo};
 use crate::reply::Reply;
 use crate::rpc::{self, Params};
 use futures_util::future::join_all;
@@ -140,23 +140,26 @@ fn row_marker(row: &Value) -> Option<Value> {
 }
 
 impl Router {
-    pub(super) async fn account_tx(&self, method: &str, params: Params, ip: Option<&str>) -> Reply {
+    pub(super) async fn account_tx(
+        &self,
+        t: &Topo,
+        method: &str,
+        params: Params,
+        ip: Option<&str>,
+    ) -> Reply {
         let named = |k: &str| params.get(k).map(|v| !v.is_null()).unwrap_or(false);
         if named("ledger_hash") || named("ledger_index") {
-            return self.ledger_scoped(method, params, ip).await;
+            return self.ledger_scoped(t, method, params, ip).await;
         }
-        let Some(top) = self.validated() else {
+        let Some(top) = t.validated() else {
             return rpc::no_upstream(method, &params).into();
         };
-        let map = self.ledger_map(top);
-        let earliest = map
-            .first()
-            .map(|s| s.lo)
-            .unwrap_or_else(|| self.live_first());
+        let map = t.ledger_map(top);
+        let earliest = map.first().map(|s| s.lo).unwrap_or_else(|| t.live_first());
         match read_query(&params, method, earliest, top) {
-            Ok(q) => self.walk(method, &params, ip, &map, &q).await.into(),
+            Ok(q) => self.walk(t, method, &params, ip, &map, &q).await.into(),
             Err(NotWalked::ToLive) => {
-                self.send(Target::Live, method, &params, 0, None, ip, true)
+                self.send(t, Target::Live, method, &params, 0, None, ip, true)
                     .await
             }
             Err(NotWalked::Error(e)) => e.into(),
@@ -166,6 +169,7 @@ impl Router {
     /// Fill one page from the groups in order, oldest or newest first.
     async fn walk(
         &self,
+        t: &Topo,
         method: &str,
         params: &Params,
         ip: Option<&str>,
@@ -255,8 +259,8 @@ impl Router {
                     .collect();
                 // A live piece goes to a live node that holds every ledger of it.
                 let answers =
-                    join_all(pages.iter().map(|(t, s, p)| {
-                        self.send(*t, method, p, 0, Some((s.lo, s.hi)), ip, true)
+                    join_all(pages.iter().map(|(g, s, p)| {
+                        self.send(t, *g, method, p, 0, Some((s.lo, s.hi)), ip, true)
                     }))
                     .await;
                 for (j, r) in batch.into_iter().zip(answers) {

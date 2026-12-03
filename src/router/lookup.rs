@@ -2,7 +2,7 @@
 //! it. The live nodes are asked first; then every range group at once, within a limit on how many
 //! such searches run together, and a hash no group holds is remembered for a while.
 
-use super::{Router, Target};
+use super::{Router, Target, Topo};
 use crate::reply::Reply;
 use crate::rpc::{self, Params};
 use crate::upstream::is_retriable;
@@ -32,6 +32,7 @@ impl Router {
     /// node gives when it does not hold the thing asked for.
     async fn search(
         &self,
+        t: &Topo,
         method: &str,
         params: &Params,
         ip: Option<&str>,
@@ -41,7 +42,7 @@ impl Router {
             Ok(Ok(p)) => p,
             _ => return Search::Busy,
         };
-        let mut futs: FuturesUnordered<_> = self
+        let mut futs: FuturesUnordered<_> = t
             .ranges
             .iter()
             .enumerate()
@@ -74,18 +75,19 @@ impl Router {
     /// history), the others are asked too, and the first that has it answers.
     async fn live_lookup(
         &self,
+        t: &Topo,
         method: &str,
         params: &Params,
         ip: Option<&str>,
         absent: &str,
     ) -> Reply {
         let first = self
-            .send(Target::Live, method, params, 0, None, ip, true)
+            .send(t, Target::Live, method, params, 0, None, ip, true)
             .await;
-        if first.error() != Some(absent) || self.live_first() >= self.live_all_from() {
+        if first.error() != Some(absent) || t.live_first() >= t.live_all_from() {
             return first;
         }
-        let mut futs: FuturesUnordered<_> = self
+        let mut futs: FuturesUnordered<_> = t
             .live
             .nodes
             .iter()
@@ -106,15 +108,21 @@ impl Router {
         first
     }
 
-    pub(super) async fn tx(&self, method: &str, params: Params, ip: Option<&str>) -> Reply {
+    pub(super) async fn tx(
+        &self,
+        t: &Topo,
+        method: &str,
+        params: Params,
+        ip: Option<&str>,
+    ) -> Reply {
         if let Some(seq) = params
             .get("ctid")
             .and_then(Value::as_str)
             .and_then(rpc::ctid_ledger)
         {
-            return match self.target_for(seq) {
-                Some(t) => {
-                    self.send(t, method, &params, 0, Some((seq, seq)), ip, true)
+            return match t.target_for(seq) {
+                Some(target) => {
+                    self.send(t, target, method, &params, 0, Some((seq, seq)), ip, true)
                         .await
                 }
                 None => {
@@ -129,26 +137,29 @@ impl Router {
             .map(str::to_ascii_uppercase);
         let Some(hash) = hash else {
             return self
-                .send(Target::Live, method, &params, 0, None, ip, true)
+                .send(t, Target::Live, method, &params, 0, None, ip, true)
                 .await;
         };
         let key = super::cache_key(method, &params);
-        self.cached(key, self.tx_search(method, &params, &hash, ip))
+        self.cached(key, self.tx_search(t, method, &params, &hash, ip))
             .await
     }
 
     async fn tx_search(
         &self,
+        t: &Topo,
         method: &str,
         params: &Params,
         hash: &str,
         ip: Option<&str>,
     ) -> Reply {
         let key = format!("tx:{hash}");
-        if let Some(t) = self.found.get(&key).await {
-            return self.send(t, method, params, 0, None, ip, true).await;
+        if let Some(target) = self.found_in(t, &key).await {
+            return self
+                .send(t, target, method, params, 0, None, ip, true)
+                .await;
         }
-        let live = self.live_lookup(method, params, ip, "txnNotFound").await;
+        let live = self.live_lookup(t, method, params, ip, "txnNotFound").await;
         if live.error() == Some("slowDown") {
             return live;
         }
@@ -156,13 +167,15 @@ impl Router {
         // it, but "not found" can then not be claimed.
         let live_down = is_retriable(&live) || live.error() == Some("noNetwork");
         let live_missing = live.error() == Some("txnNotFound");
-        if !(live_missing || live_down) || self.ranges.is_empty() {
+        if !(live_missing || live_down) || t.ranges.is_empty() {
             return live;
         }
         if !self.absent.contains_key(&key) {
-            match self.search(method, params, ip, "txnNotFound").await {
+            match self.search(t, method, params, ip, "txnNotFound").await {
                 Search::At(i, r) => {
-                    self.found.insert(key, Target::Range(i)).await;
+                    self.found
+                        .insert(key, (t.generation, Target::Range(i)))
+                        .await;
                     return r;
                 }
                 Search::Absent => self.absent.insert(key, ()).await,
@@ -179,15 +192,16 @@ impl Router {
 
     pub(super) async fn by_hash(
         &self,
+        t: &Topo,
         method: &str,
         params: Params,
         hash: String,
         ip: Option<&str>,
     ) -> Reply {
-        match self.place_ledger_hash(&hash, ip).await {
-            Ok((t, seq)) => {
+        match self.place_ledger_hash(t, &hash, ip).await {
+            Ok((target, seq)) => {
                 let at = seq.map(|s| (s, s));
-                self.send(t, method, &params, 0, at, ip, true).await
+                self.send(t, target, method, &params, 0, at, ip, true).await
             }
             Err(Miss::NotFound) => rpc::lgr_not_found(method, &params).into(),
             Err(Miss::Down) => rpc::no_upstream(method, &params).into(),
@@ -200,24 +214,27 @@ impl Router {
     /// moves on, and asking them first is one call).
     async fn place_ledger_hash(
         &self,
+        t: &Topo,
         hash: &str,
         ip: Option<&str>,
     ) -> Result<(Target, Option<u32>), Miss> {
         let key = format!("ledger:{hash}");
-        if let Some(t) = self.found.get(&key).await {
-            return Ok((t, None));
+        if let Some(target) = self.found_in(t, &key).await {
+            return Ok((target, None));
         }
         let mut p = Params::new();
         p.insert("ledger_hash".into(), json!(hash));
-        let live = self.live_lookup("ledger", &p, ip, "lgrNotFound").await;
+        let live = self.live_lookup(t, "ledger", &p, ip, "lgrNotFound").await;
         if !live.is_error() {
             return Ok((Target::Live, ledger_seq(&live.into_value())));
         }
         let live_down = is_retriable(&live) || live.error() == Some("noNetwork");
         if !self.absent.contains_key(&key) {
-            match self.search("ledger", &p, ip, "lgrNotFound").await {
+            match self.search(t, "ledger", &p, ip, "lgrNotFound").await {
                 Search::At(i, _) => {
-                    self.found.insert(key, Target::Range(i)).await;
+                    self.found
+                        .insert(key, (t.generation, Target::Range(i)))
+                        .await;
                     return Ok((Target::Range(i), None));
                 }
                 Search::Absent => self.absent.insert(key, ()).await,

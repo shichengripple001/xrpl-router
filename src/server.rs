@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::nodes::{poll_node, spawn_poller};
+use crate::nodes::{poll_node, spawn_poller, Node};
 use crate::router::Router;
 use crate::rpc;
 use crate::ws;
@@ -17,6 +17,9 @@ use std::sync::Arc;
 pub struct App {
     pub router: Arc<Router>,
     pub trust_forwarded_for: bool,
+    /// The configuration the router started with: a reload changes only the nodes.
+    started_with: Config,
+    reloading: tokio::sync::Mutex<()>,
 }
 
 impl App {
@@ -24,7 +27,66 @@ impl App {
         Arc::new(App {
             router: Arc::new(Router::new(cfg)),
             trust_forwarded_for: cfg.trust_forwarded_for,
+            started_with: cfg.clone(),
+            reloading: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Switch to the nodes of `cfg` without a restart: open connections, WebSocket clients and the
+    /// cache stay. Nodes already known keep their health and counters; new nodes are polled once
+    /// before any request can go to them; removed nodes stop being polled. Other settings (listen
+    /// address, cache, upstream limits) only change with a restart, and a change to them is reported.
+    pub async fn reload(&self, cfg: &Config) -> Result<String, String> {
+        cfg.validate()?;
+        let _one_at_a_time = self.reloading.lock().await;
+        let before: Vec<usize> = self
+            .router
+            .all_nodes()
+            .iter()
+            .map(|n| Arc::as_ptr(n) as usize)
+            .collect();
+        let next = self.router.next_topo(cfg);
+        let added: Vec<Arc<Node>> = next
+            .all_nodes()
+            .into_iter()
+            .filter(|n| !before.contains(&(Arc::as_ptr(n) as usize)))
+            .collect();
+        join_all(added.iter().map(|n| poll_node(&self.router.up, n))).await;
+        let generation = next.generation;
+        let groups = next.ranges.len();
+        let removed = self.router.swap_topo(next);
+        for n in &removed {
+            n.retired.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for n in &added {
+            spawn_poller(self.router.up.clone(), n.clone());
+        }
+        let s = &self.started_with;
+        let mut restart = Vec::new();
+        if s.listen != cfg.listen {
+            restart.push("listen");
+        }
+        if s.trust_forwarded_for != cfg.trust_forwarded_for {
+            restart.push("trust_forwarded_for");
+        }
+        if format!("{:?}", s.cache) != format!("{:?}", cfg.cache) {
+            restart.push("[cache]");
+        }
+        if format!("{:?}", s.upstream) != format!("{:?}", cfg.upstream) {
+            restart.push("[upstream]");
+        }
+        let mut msg = format!(
+            "configuration {generation}: {groups} range groups, {} nodes added, {} removed",
+            added.len(),
+            removed.len()
+        );
+        if !restart.is_empty() {
+            msg.push_str(&format!(
+                "; changes to {} take effect only after a restart",
+                restart.join(", ")
+            ));
+        }
+        Ok(msg)
     }
 
     /// Poll every node once so routing starts with real health data, then keep polling.
@@ -88,7 +150,7 @@ async fn rpc_handler(
             .into_response();
     }
     let r = &app.router;
-    match r.up.call_raw(&r.live, body, Some(&ip)).await {
+    match r.up.call_raw(&r.topo().live, body, Some(&ip)).await {
         Ok((status, b, ctype)) => {
             let mut resp = (
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),

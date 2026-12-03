@@ -1,12 +1,15 @@
-//! Which node group holds which ledgers.
+//! The nodes the router sends to, and which group holds which ledgers.
 
-use super::Router;
+use crate::config::{Config, NodeSpec};
+use crate::nodes::{Kind, Node, Pool};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A group of nodes a request can go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Live,
-    /// Index into `Router::ranges`.
+    /// Index into `Topo::ranges`.
     Range(usize),
 }
 
@@ -18,7 +21,87 @@ pub struct Span {
     pub target: Option<Target>,
 }
 
-impl Router {
+/// Replicas of one slice of history. What the slice holds is whatever its nodes report.
+pub struct RangeGroup {
+    pub pool: Pool,
+}
+
+/// The nodes, as configured. A reload builds a new one and swaps it in whole; a request uses one
+/// `Topo` from start to end, so group numbers in it stay consistent.
+pub struct Topo {
+    /// Counts reloads; what was learned about a group number holds only for the same generation.
+    pub generation: u64,
+    pub live: Pool,
+    pub ranges: Vec<RangeGroup>,
+    pub nft: Option<Pool>,
+    live_first_cfg: Option<u32>,
+}
+
+impl Topo {
+    /// The nodes of `cfg`. A node already known (`old`, by kind and address) is reused with its
+    /// health, counters and slots; the others are new and not yet polled.
+    pub fn build(cfg: &Config, old: Option<&Topo>, generation: u64) -> Topo {
+        let inflight = cfg.upstream.max_inflight;
+        let known: HashMap<(String, Kind), Arc<Node>> = old
+            .map(|t| {
+                t.all_nodes()
+                    .into_iter()
+                    .map(|n| ((n.rpc.clone(), n.kind), n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let node = |spec: &NodeSpec, kind: Kind| -> Arc<Node> {
+            known
+                .get(&(spec.rpc().to_string(), kind))
+                .cloned()
+                .unwrap_or_else(|| Node::new(spec, kind, inflight))
+        };
+        let pool = |specs: &[NodeSpec], kind: Kind| {
+            Pool::of(specs.iter().map(|s| node(s, kind)).collect())
+        };
+        Topo {
+            generation,
+            live: pool(
+                &cfg.live.nodes,
+                Kind::Live {
+                    require_full: cfg.live.require_full,
+                },
+            ),
+            ranges: cfg
+                .range
+                .iter()
+                .map(|r| RangeGroup {
+                    pool: pool(&r.nodes, Kind::Range),
+                })
+                .collect(),
+            nft: cfg.nft.as_ref().map(|n| pool(&n.nodes, Kind::Nft)),
+            live_first_cfg: cfg.live.first,
+        }
+    }
+
+    pub fn all_nodes(&self) -> Vec<Arc<Node>> {
+        let mut v: Vec<Arc<Node>> = self.live.nodes.clone();
+        for r in &self.ranges {
+            v.extend(r.pool.nodes.iter().cloned());
+        }
+        if let Some(n) = &self.nft {
+            v.extend(n.nodes.iter().cloned());
+        }
+        v
+    }
+
+    pub fn pool(&self, target: Target) -> &Pool {
+        match target {
+            Target::Live => &self.live,
+            Target::Range(i) => &self.ranges[i].pool,
+        }
+    }
+
+    /// Newest validated ledger every healthy live node has.
+    pub fn validated(&self) -> Option<u32> {
+        self.live.min_validated()
+    }
+
     /// Oldest ledger the live nodes serve: from here on, every ledger is held by at least one healthy
     /// live node (a request goes to one that holds it). Ranges are cut off below it so the two never
     /// overlap.

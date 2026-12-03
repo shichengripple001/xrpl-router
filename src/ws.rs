@@ -44,8 +44,9 @@ async fn connect_live(router: &Router, ip: &str) -> Result<Upstream, String> {
 async fn connect_live_once(router: &Router, ip: &str) -> Result<Upstream, String> {
     let mut tried = Vec::new();
     let mut last = "no live node".to_string();
-    for _ in 0..router.live.nodes.len() {
-        let Some((idx, node)) = router.live.pick(&tried, 0, None) else {
+    let t = router.topo();
+    for _ in 0..t.live.nodes.len() {
+        let Some((idx, node)) = t.live.pick(&tried, 0, None) else {
             break;
         };
         tried.push(idx);

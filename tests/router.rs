@@ -1193,3 +1193,86 @@ async fn a_live_node_whose_complete_ledgers_trails_its_validated_ledger_still_se
     assert_ne!(r["error"], "noNetwork", "{r}");
     assert_eq!(live.count("account_info"), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_switches_the_nodes_without_dropping_clients() {
+    let e = env(1, false).await;
+    // A third range node that holds what range A holds (the same transactions).
+    let c = spawn_mock(MockSpec {
+        name: "rangeC",
+        complete: vec![(1, 499)],
+        validated: 499,
+        rows: rows(ACC, 100..110, "A"),
+        hashes: vec![],
+    })
+    .await;
+    let tx = rows(ACC, 104..105, "A")[0].3.clone();
+    let r = call(&e, "tx", json!({"transaction": tx})).await;
+    assert_eq!(r["node"], "rangeA", "{r}");
+    let mut ws = ws_connect(&e).await;
+    let r = ws_ask(
+        &mut ws,
+        json!({"id": 1, "command": "account_info", "account": ACC, "ledger_index": 100}),
+    )
+    .await;
+    assert_eq!(r["result"]["node"], "rangeA", "{r}");
+    let live_requests = e.app.router.status()["live"][0]["requests"]
+        .as_u64()
+        .unwrap();
+
+    // Range A is replaced by range C, and the order of the groups changes.
+    let toml = format!(
+        "listen = \"127.0.0.1:0\"\n[live]\nnodes = [\"{}\"]\n[[range]]\nnodes = [\"{}\"]\n[[range]]\nnodes = [\"{}\"]\n[upstream]\npoll_ms = 600000\n",
+        e.live[0].url, e.b.url, c.url
+    );
+    let cfg: Config = toml::from_str(&toml).unwrap();
+    let msg = e.app.reload(&cfg).await.unwrap();
+    assert!(msg.contains("1 nodes added, 1 removed"), "{msg}");
+    let s = e.app.router.status();
+    assert_eq!(s["config_generation"], 1, "{s}");
+    assert_eq!(
+        s["ranges"][1]["holds"],
+        json!([[1, 499]]),
+        "the new node was polled before use: {s}"
+    );
+    assert_eq!(s["gaps"], json!([]), "{s}");
+    // A node that stayed keeps its counters.
+    assert!(
+        s["live"][0]["requests"].as_u64().unwrap() >= live_requests,
+        "{s}"
+    );
+
+    // Requests follow the new nodes; range A is no longer asked.
+    let a_before = e.a.count("account_info") + e.a.count("tx");
+    let r = call(
+        &e,
+        "account_info",
+        json!({"account": ACC, "ledger_index": 101}),
+    )
+    .await;
+    assert_eq!(r["node"], "rangeC", "{r}");
+    let r = call(
+        &e,
+        "account_info",
+        json!({"account": ACC, "ledger_index": 700}),
+    )
+    .await;
+    assert_eq!(r["node"], "rangeB", "{r}");
+    // Where a transaction was found belongs to the old group numbers: it is looked up again.
+    let r = call(&e, "tx", json!({"transaction": tx, "binary": false})).await;
+    assert_eq!(r["node"], "rangeC", "{r}");
+    assert_eq!(e.a.count("account_info") + e.a.count("tx"), a_before);
+
+    // The WebSocket client connected before the reload is still served.
+    let r = ws_ask(
+        &mut ws,
+        json!({"id": 2, "command": "account_info", "account": ACC, "ledger_index": 102}),
+    )
+    .await;
+    assert_eq!(r["result"]["node"], "rangeC", "{r}");
+
+    // A configuration that does not validate is refused, and the running one stays.
+    let bad: Config = toml::from_str("[live]\nnodes = []\n").unwrap();
+    assert!(e.app.reload(&bad).await.is_err());
+    assert_eq!(e.app.router.status()["config_generation"], 1);
+}

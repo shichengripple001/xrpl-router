@@ -50,6 +50,16 @@ tree. A node has at most `upstream.max_inflight` requests in flight; a request t
 group holds what all its nodes hold. Appending a chunk and restarting the replicas one at a time
 changes the routing by itself.
 
+**Changing the nodes needs no restart.** On `SIGHUP`, or when the config file changes (checked every
+5 s, so an updated Kubernetes ConfigMap is picked up), the router reloads its node lists: live nodes,
+range groups and the NFT service. Open connections, WebSocket clients and the cache stay. A node
+already known keeps its health and counters; a new node is polled once before any request goes to
+it; a removed node stops being polled (a WebSocket client already connected through a removed live
+node keeps its connection until it closes). A file that does not load, or does not validate, leaves
+the running configuration as it is. Other settings (`listen`, `trust_forwarded_for`, `[cache]`,
+`[upstream]`) take effect only after a restart; the log says so. `/status` shows
+`config_generation`, which counts reloads.
+
 ### `account_tx`
 
 xrpld's marker is `{ledger, seq}` of the first row *not* returned, and it resumes only at a row that
