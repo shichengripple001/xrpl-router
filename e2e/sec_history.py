@@ -259,7 +259,8 @@ def sec_D():
         c0 = counts()
         rpc(RT, "tx", {"transaction": h, "binary": True})
         d = delta(c0, counts())
-        check("another form of a found lookup asks only the node that holds it (location cache)", sum(d.values()) == 1, str(d))
+        # At most the one node that holds it (none if an earlier run left the answer in the cache).
+        check("another form of a found lookup asks at most the node that holds it, never every group (location cache)", sum(d.values()) <= 1, str(d))
         for L in rnd.sample(range(*[GR[g][0], GR[g][1] + 1]), 3):
             ref = rpc(oracle(g, L), "ledger", {"ledger_index": L})
             h = ref["ledger_hash"]
