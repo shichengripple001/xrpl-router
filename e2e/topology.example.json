@@ -1,0 +1,66 @@
+{
+ "routers": {
+  "main": "http://127.0.0.1:5111/",
+  "live_only": "http://127.0.0.1:5112/"
+ },
+ "live": {
+  "A": {
+   "rpc": "http://127.0.0.1:5015/",
+   "admin": "http://127.0.0.1:5115/",
+   "ws": [
+    "127.0.0.1",
+    6016
+   ],
+   "pid_file": "/var/run/xrpld-live-a.pid",
+   "start_cmd": "systemctl start xrpld-live-a"
+  },
+  "B": {
+   "rpc": "http://127.0.0.1:5016/",
+   "admin": "http://127.0.0.1:5116/",
+   "ws": [
+    "127.0.0.1",
+    6017
+   ]
+  }
+ },
+ "ranges": {
+  "R1": {
+   "ledgers": [
+    1000001,
+    1022700
+   ],
+   "nodes": [
+    "http://10.0.1.11:51235/",
+    "http://10.0.1.12:51235/"
+   ]
+  },
+  "R2": {
+   "ledgers": [
+    2000001,
+    2001500
+   ],
+   "nodes": [
+    "http://10.0.2.11:51235/"
+   ]
+  },
+  "R3": {
+   "ledgers": [
+    3000001,
+    3003000
+   ],
+   "nodes": [
+    "http://127.0.0.1:51311/"
+   ]
+  },
+  "R4": {
+   "ledgers": [
+    3003001,
+    3005500
+   ],
+   "nodes": [
+    "http://127.0.0.1:51312/"
+   ]
+  }
+ },
+ "restart_router": "systemctl restart xrpl-router"
+}

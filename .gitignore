@@ -1,1 +1,6 @@
 /target
+
+# end-to-end tests: one deployment's addresses, and run output
+e2e/topology.json
+e2e/*.log
+e2e/__pycache__/
