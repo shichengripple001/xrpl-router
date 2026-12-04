@@ -180,18 +180,32 @@ check("a JSON array (batch) -> HTTP 400: xrpld has no batch requests", status ==
 
 # ------------------------------------------------------------------ load is charged to the forwarded client address
 if THROTTLE:
-    heavy_ip, seen, stop = "203.0.113.50", {}, [False]
+    import multiprocessing as mp
+    heavy_ip = "203.0.113.50"
     t0 = time.time()
 
-    def hammer(_):
-        while not stop[0] and time.time() - t0 < 90:
-            status, js, raw = post({"method": "ledger_data", "params": [{"ledger_index": random.randint(lo, hi), "limit": 256}]}, heavy_ip)
-            k = "503 overloaded" if status == 503 and b"overloaded" in raw else "warning" if js and js.get("result", {}).get("warning") == "load" else str(status)
-            seen[k] = seen.get(k, 0) + 1
-            if k == "503 overloaded":
-                stop[0] = True
-    with concurrent.futures.ThreadPoolExecutor(16) as ex:
-        list(ex.map(hammer, range(16)))
+    def hammer_proc(stop, out):
+        """One process, 16 threads: a single Python process cannot send fast enough to pass the limit."""
+        seen = {}
+
+        def one(_):
+            while not stop.is_set() and time.time() - t0 < 90:
+                status, js, raw = post({"method": "ledger_data", "params": [{"ledger_index": random.randint(lo, hi), "limit": 256}]}, heavy_ip)
+                k = "503 overloaded" if status == 503 and b"overloaded" in raw else "warning" if js and js.get("result", {}).get("warning") == "load" else str(status)
+                seen[k] = seen.get(k, 0) + 1
+                if k == "503 overloaded":
+                    stop.set()
+        with concurrent.futures.ThreadPoolExecutor(16) as ex:
+            list(ex.map(one, range(16)))
+        out.put(seen)
+    stop, out = mp.Event(), mp.Queue()
+    procs = [mp.Process(target=hammer_proc, args=(stop, out)) for _ in range(8)]
+    [p.start() for p in procs]
+    seen = {}
+    for _ in procs:
+        for k, v in out.get().items():
+            seen[k] = seen.get(k, 0) + v
+    [p.join() for p in procs]
     check("a forwarded client over the load limit gets a bare HTTP 503 'Server is overloaded' (the router turns it into slowDown)",
           seen.get("503 overloaded", 0) > 0, f"{seen} in {time.time() - t0:.0f}s")
     other = call("ledger_data", {"ledger_index": hi, "limit": 5})

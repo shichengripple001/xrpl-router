@@ -444,6 +444,94 @@ def sec_G3():
     check("the node is taken back once it has caught up", back is not None, f"after {back and round(back)}s")
 
 
+def sec_H2():
+    """A slow range replica, and replicas that report different ledgers. Needs the two test routers and proxies
+    of ops/proxy.py (see ops/README.md): RT_SLOW has one replica behind a 0.7 s-per-direction delay, RT_TRIM has
+    one replica reporting a shorter `complete_ledgers`."""
+    section("H. a slow replica of a range")
+    slow = os.environ.get("RT_SLOW", "http://127.0.0.1:5121/")
+    trim = os.environ.get("RT_TRIM", "http://127.0.0.1:5122/")
+    lo = GR["R1"][0] + 12000
+    fast_h, fast_p = "10.170.15.119", 51235
+
+    def burst(n, off):
+        errs, lat = collections.Counter(), []
+        for i in range(n):
+            t0 = time.time()
+            r = rpc(slow, "ledger", {"ledger_index": lo + off + i * 7})
+            lat.append(time.time() - t0)
+            if r.get("status") != "success":
+                errs[r.get("error")] += 1
+        lat.sort()
+        return errs, lat
+    # (a ledger asked before is answered from memory, so each burst asks for ledgers not asked yet)
+    errs, lat = burst(40, 0)
+    fast = sum(1 for x in lat if x < 0.5)
+    check("40 requests with one slow replica: all answered, and the fast replica takes a share", not errs and fast >= 10, f"{dict(errs)}; {fast} fast, max {lat[-1]:.2f}s")
+    block(fast_h, fast_p, "DROP")
+    try:
+        time.sleep(8)
+        errs, lat = burst(10, 400)
+        check("only the slow replica left (the fast one black-holed): still answered", not errs, f"{dict(errs)}; p50 {lat[5]:.2f}s max {lat[-1]:.2f}s")
+    finally:
+        unblock(fast_h, fast_p)
+    time.sleep(8)
+    errs, lat = burst(20, 600)
+    fast = sum(1 for x in lat if x < 0.5)
+    check("fast replica back: answered, and it takes a share again", not errs and fast >= 5, f"{dict(errs)}; {fast} of 20 fast")
+
+    section("H. replicas that report different ledgers")
+    st = status(trim)
+    held = [list(x) for x in st["ranges"][0]["holds"]]
+    check("the group holds only what both replicas report", held == [[GR["R1"][0] + 10000, GR["R1"][1]]], str(held))
+    r = rpc(trim, "ledger", {"ledger_index": GR["R1"][0] + 5000})
+    check("a ledger one replica lacks -> lgrNotFound, not a wrong answer", r.get("error") == "lgrNotFound", str(r.get("error") or r.get("status")))
+    ok = all(rpc(trim, "ledger", {"ledger_index": GR["R1"][0] + 10500 + i * 11}).get("status") == "success" for i in range(20))
+    check("ledgers both replicas hold are served", ok, "")
+
+
+def sec_K2():
+    """Steady mixed traffic for SOAK_SECS (default 600): no errors, and the router's memory and open files stay level."""
+    section("K. soak")
+    secs = int(os.environ.get("SOAK_SECS", "600"))
+    pid = sh(f"pgrep -f 'xrpl-router --config.*router-xff.toml' | head -1")
+    fds = lambda: int(sh(f"ls /proc/{pid}/fd | wc -l") or 0)
+    stop, errs, n = [False], collections.Counter(), [0]
+    rs = [GR["R3"], GR["R4"], GR["R1"]]
+
+    def one():
+        while not stop[0]:
+            g = random.choice(rs)
+            k = random.random()
+            hdr = {"X-Forwarded-For": f"10.{random.randint(1, 250)}.{random.randint(0, 250)}.{random.randint(1, 250)}"}
+            if k < 0.5:
+                r = rpc(RT, "ledger", {"ledger_index": random.randint(g[0], g[1]), "transactions": True}, hdr)
+            elif k < 0.7:
+                r = rpc(RT, "ledger_data", {"ledger_index": random.randint(g[0], g[1]), "limit": 20}, hdr)
+            elif k < 0.9:
+                r = rpc(RT, "server_info", {}, hdr)
+            else:
+                r = rpc(RT, "ledger", {"ledger_index": "validated"}, hdr)
+            n[0] += 1
+            if r.get("status") != "success":
+                errs[r.get("error")] += 1
+            time.sleep(0.02)
+    th = [threading.Thread(target=one) for _ in range(24)]
+    [t.start() for t in th]
+    samples = []
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        time.sleep(30)
+        samples.append((int(time.time() - t0), router_rss(RT_PORT), fds(), n[0], sum(errs.values())))
+        info(f"soak {samples[-1][0]}s: rss {samples[-1][1]} MB, fds {samples[-1][2]}, requests {samples[-1][3]}, errors {samples[-1][4]}")
+    stop[0] = True
+    [t.join() for t in th]
+    check(f"{n[0]} requests over {secs}s: no errors", not errs, str(dict(errs)))
+    mid = samples[len(samples) // 3]
+    check("router memory level (last sample within 15% of one third in)", samples[-1][1] <= mid[1] * 1.15 + 20, f"{mid[1]} -> {samples[-1][1]} MB")
+    check("open files level", samples[-1][2] <= mid[2] + 20, f"{mid[2]} -> {samples[-1][2]}")
+
+
 # ================================================================ H. failures
 def sec_H():
     setup()
