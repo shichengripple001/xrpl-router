@@ -4,3 +4,4 @@
 e2e/topology.json
 e2e/*.log
 e2e/__pycache__/
+*.jsonl
