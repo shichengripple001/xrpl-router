@@ -187,7 +187,7 @@ pub fn parse_http(body: Value) -> Result<(String, Params), Value> {
         ));
     };
     let bad = |method: &str| invalid_params("params must hold one object.", method, &Params::new());
-    let params = match body.remove("params") {
+    let mut params = match body.remove("params") {
         None | Some(Value::Null) => Params::new(),
         Some(Value::Array(a)) if a.is_empty() => Params::new(),
         Some(Value::Array(mut a)) if a.len() == 1 => match a.pop() {
@@ -197,5 +197,25 @@ pub fn parse_http(body: Value) -> Result<(String, Params), Value> {
         Some(Value::Object(m)) => m,
         _ => return Err(bad(&method)),
     };
+    // Some clients put a stray `"method": false` among the parameters. No method has such a parameter;
+    // xrpld takes it for the command name and fails with unknownCmd, Clio ignores it (seen in mainnet
+    // Clio logs), so the router drops it and answers as Clio does.
+    params.remove("method");
     Ok((method, params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_stray_method_among_the_parameters_is_dropped() {
+        let body = json!({"method": "ledger", "params": [{"ledger_index": 5, "method": false, "transactions": true}]});
+        let (method, params) = parse_http(body).unwrap();
+        assert_eq!(method, "ledger");
+        assert!(!params.contains_key("method"));
+        assert_eq!(params["ledger_index"], 5);
+        assert_eq!(params["transactions"], true);
+    }
 }
