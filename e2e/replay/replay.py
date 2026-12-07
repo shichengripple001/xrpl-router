@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay recorded requests (pull_logs.py output) against the router, and compare with a reference node.
 
-usage: replay.py REQUESTS.jsonl ROUTER_URL REFERENCE_URL [--scale 0.25] [--max 60000] [--threads 64]
+usage: replay.py REQUESTS.jsonl ROUTER_URL REFERENCE_URL [--scale=0.25] [--max=60000] [--threads=64] [--repeat=1] [--compare=yes|no]
   Requests are sent in recorded order, at SCALE times the recorded rate, each with a random X-Forwarded-For
   (the router and nodes must trust the sender). Never replayed: submit, subscribe, and the administrator methods.
   A request that names a ledger by number or hash is also sent to the reference node and the answers compared;
@@ -17,6 +17,7 @@ args = [a for a in sys.argv[1:] if not a.startswith("--")]
 opt = {a.split("=")[0]: a.split("=")[1] for a in sys.argv[1:] if a.startswith("--") and "=" in a}
 path, router, ref = args[0], args[1].rstrip("/") + "/", args[2].rstrip("/") + "/"
 scale, limit, threads = float(opt.get("--scale", 0.25)), int(opt.get("--max", 60000)), int(opt.get("--threads", 64))
+repeat, compare = int(opt.get("--repeat", 1)), opt.get("--compare", "yes") == "yes"
 # Clio-only methods: the router needs the NFT service for them, so a plain xrpld reference cannot answer them.
 NFT_SERVICE = {"nft_info", "nfts_by_issuer", "nft_history"}
 VOLATILE = {"validated", "warnings", "warning", "load_factor", "time"}
@@ -54,6 +55,8 @@ reqs = [json.loads(l) for l in open(path)]
 reqs = sorted((r for r in reqs if r["method"] and r["method"] not in SKIP), key=lambda r: r["ts"])
 if len(reqs) > limit:
     reqs = sorted(random.Random(1).sample(reqs, limit), key=lambda r: r["ts"])
+span = reqs[-1]["ts"] - reqs[0]["ts"] + 1
+reqs = [dict(r, ts=r["ts"] + i * span) for i in range(repeat) for r in reqs]   # --repeat: play the sample again, to run longer
 t_start, ts0 = time.time(), reqs[0]["ts"]
 out = collections.defaultdict(collections.Counter)
 lat, diffs, lock = [], [], threading.Lock()
@@ -72,7 +75,7 @@ def one(r):
         out[r["method"]]["router " + out_a] += 1
         if out_a in ("unknownCmd", "tooBusy", "noNetwork", "slowDown") and len(samples[(r["method"], out_a)]) < 2:
             samples[(r["method"], out_a)].append((json.dumps(r["params"])[:160], round(dt, 2)))
-    if names_ledger(r["params"]):
+    if compare and names_ledger(r["params"]):
         b, _ = send(ref, r["method"], r["params"], ip)
         out_b = "success" if b.get("status") == "success" else b.get("error", "?")
         with lock:
