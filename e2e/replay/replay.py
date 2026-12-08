@@ -61,6 +61,7 @@ t_start, ts0 = time.time(), reqs[0]["ts"]
 out = collections.defaultdict(collections.Counter)
 lat, diffs, lock = [], [], threading.Lock()
 samples = collections.defaultdict(list)
+per_method = collections.defaultdict(list)
 
 
 def one(r):
@@ -72,6 +73,7 @@ def one(r):
     out_a = "success" if a.get("status") == "success" else a.get("error", "?")
     with lock:
         lat.append(dt)
+        per_method[r["method"]].append(dt)
         out[r["method"]]["router " + out_a] += 1
         if out_a in ("unknownCmd", "tooBusy", "noNetwork", "slowDown") and len(samples[(r["method"], out_a)]) < 2:
             samples[(r["method"], out_a)].append((json.dumps(r["params"])[:160], round(dt, 2)))
@@ -94,6 +96,8 @@ def one(r):
 with concurrent.futures.ThreadPoolExecutor(threads) as ex:
     list(ex.map(one, reqs))
 lat.sort()
+print("per method (router, ms): " + "; ".join(f"{m} n={len(v)} mean {1000*sum(v)/len(v):.1f} p50 {1000*sorted(v)[len(v)//2]:.1f} p99 {1000*sorted(v)[int(len(v)*.99)]:.1f}" for m, v in sorted(per_method.items(), key=lambda kv: -len(kv[1]))[:12]))
+print("mean all methods (ms): %.1f" % (1000*sum(lat)/len(lat)))
 print(f"{len(reqs)} requests in {time.time() - t_start:.0f}s at {scale}x; router latency p50 {lat[len(lat)//2]*1000:.0f} ms, p99 {lat[int(len(lat)*.99)]*1000:.0f} ms")
 tot = collections.Counter()
 for m, c in sorted(out.items(), key=lambda kv: -sum(kv[1].values())):

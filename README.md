@@ -132,7 +132,7 @@ searched for twice), caching, failover, the client address reaching the nodes, a
 load limit, and the WebSocket proxy (pass-through, routing of history requests, closing when the node
 goes away).
 
-`e2e/` holds the end-to-end tests against real xrpld nodes: `TESTPLAN.md` is the plan and the results,
+`e2e/` holds the end-to-end tests against real xrpld nodes: `TESTPLAN.md` is the plan, `RESULTS.md` the results and capacity,
 `UPGRADES.md` what to check before a new xrpld version serves behind the router, `CLIO.md` what
 using Clio nodes would need.
 
